@@ -264,3 +264,103 @@ def test_kyc_toggle_allows_stranger_sell_match_when_off():
     deliver(bot2, FIXTURE)
     bot2.process_order(sell_order(STATUS_WAITING_SELLER_RELEASE, buyer="Mary Jane"))
     assert any("KYC name check OFF" in m for m in bot2.tg.sent)
+
+
+def test_dashboard_inline_buttons_and_callbacks():
+    from p2pbot.config import AdSettings, NewModeSettings
+
+    class RecordingTelegram(FakeTelegram):
+        def __init__(self):
+            super().__init__()
+            self.edits = []
+            self.answers = []
+
+        def send(self, text, buttons=None):
+            self.sent.append((text, buttons))
+
+        def edit_message(self, message_id, text, buttons=None):
+            self.edits.append((message_id, text, buttons))
+
+        def answer_callback(self, callback_query_id, text=""):
+            self.answers.append((callback_query_id, text))
+
+    tg = RecordingTelegram()
+    bot = Bot(
+        settings(ads=AdSettings(advertiser_level="new"),
+                 new_mode=NewModeSettings(sell_min_price=Decimal("1620"), min_spread=Decimal("20"))),
+        bybit=None, nomba=FakeNomba(), db=Database(":memory:"), telegram=tg,
+    )
+    text, buttons = bot.dashboard()
+    assert "P2P Bot Dashboard" in text
+    all_callbacks = [b["callback_data"] for row in buttons for b in row]
+    assert "dash:refresh" in all_callbacks
+    assert "toggle:kyc" in all_callbacks
+    assert "toggle:opt1" in all_callbacks
+    assert "toggle:opt4" in all_callbacks
+    assert "act:findbuys" in all_callbacks
+
+    # Tapping toggles updates state and edits dashboard in place.
+    assert "OFF" in bot.handle_callback("toggle:kyc", 42)
+    assert bot.autopilot.kyc_enabled() is False
+    assert "OFF" in bot.handle_callback("toggle:opt1", 42)
+    assert bot.new_restock.option1_enabled() is False
+    assert "OFF" in bot.handle_callback("toggle:opt4", 42)
+    assert bot.new_restock.option4_enabled() is False
+    assert "paused" in bot.handle_callback("toggle:ads", 42).lower()
+    assert bot.ads.paused is True
+    assert "stopped" in bot.handle_callback("toggle:autopilot", 42).lower()
+    assert bot.autopilot.stopped is True
+    assert len(tg.edits) == 5
+
+    # REGULAR dashboard shows Refill Naira instead of Option 1/4 buttons.
+    reg = Bot(settings(), bybit=None, nomba=FakeNomba(), db=Database(":memory:"), telegram=RecordingTelegram())
+    _, reg_buttons = reg.dashboard()
+    reg_cbs = [b["callback_data"] for row in reg_buttons for b in row]
+    assert "act:refill" in reg_cbs
+    assert "toggle:opt1" not in reg_cbs
+
+
+def test_telegram_handle_commands_ignores_other_chats_and_handles_callbacks():
+    from p2pbot.telegram import Telegram
+
+    class FakeResp:
+        def __init__(self, data, status_code=200, text=""):
+            self._data = data
+            self.status_code = status_code
+            self.text = text
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._data
+
+    class FakeSession:
+        def __init__(self, updates):
+            self.updates = updates
+            self.posts = []
+
+        def get(self, url, params=None, timeout=15):
+            return FakeResp({"result": self.updates})
+
+        def post(self, url, json=None, timeout=15):
+            self.posts.append((url.rsplit("/", 1)[-1], json))
+            return FakeResp({"ok": True})
+
+    updates = [
+        {"update_id": 1, "message": {"chat": {"id": 999}, "text": "/start"}},
+        {"update_id": 2, "callback_query": {"id": "cb_bad", "data": "toggle:kyc", "message": {"message_id": 5, "chat": {"id": 999}}}},
+        {"update_id": 3, "message": {"chat": {"id": 123}, "text": "/start"}},
+        {"update_id": 4, "callback_query": {"id": "cb_ok", "data": "toggle:kyc", "message": {"message_id": 9, "chat": {"id": 123}}}},
+    ]
+    sess = FakeSession(updates)
+    tg = Telegram("tok", "123", session=sess)
+    seen_cb = []
+    tg.handle_commands(
+        {"/start": lambda _a="": ("Dashboard", [[{"text": "Refresh", "callback_data": "dash:refresh"}]])},
+        on_callback=lambda d, mid: (seen_cb.append((d, mid)) or "Done"),
+    )
+    assert seen_cb == [("toggle:kyc", 9)]
+    assert [p[0] for p in sess.posts] == ["sendMessage", "answerCallbackQuery"]
+    assert sess.posts[0][1]["reply_markup"]["inline_keyboard"][0][0]["text"] == "Refresh"
+    assert sess.posts[1][1] == {"callback_query_id": "cb_ok", "text": "Done"}

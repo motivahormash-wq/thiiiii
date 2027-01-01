@@ -83,7 +83,8 @@ Only your own chat is answered.
 
 | Command | Does |
 |---|---|
-| `/status` | Mode, advertiser level, KYC check, balances, toggles |
+| `/start` / `/menu` | Open the interactive dashboard with inline buttons |
+| `/status` | Mode, advertiser level, KYC check, balances, toggles (with buttons) |
 | `/stop` / `/go` | Halt or resume ALL automatic releases, payments and refills |
 | `/release ID` | Release a SELL order the bot held back |
 | `/pay ID` | Pay a BUY order the bot held back |

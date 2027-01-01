@@ -369,11 +369,117 @@ class Bot:
                                       fallback_sell_price=sell_hint, force=True)
                 or "No restock report right now.")
 
+    def dashboard_buttons(self) -> list[list[dict[str, str]]]:
+        auto_label = "⏸ Autopilot: ON" if not self.autopilot.stopped else "▶️ Autopilot: STOPPED"
+        kyc_label = "🛡 KYC: ON" if self.autopilot.kyc_enabled() else "⚠️ KYC: OFF"
+        ads_label = "📢 Ads: ON" if not self.ads.paused else "⏸ Ads: PAUSED"
+        rows: list[list[dict[str, str]]] = [
+            [
+                {"text": "🔄 Refresh", "callback_data": "dash:refresh"},
+                {"text": "📊 Prices", "callback_data": "dash:prices"},
+            ],
+            [
+                {"text": auto_label, "callback_data": "toggle:autopilot"},
+                {"text": kyc_label, "callback_data": "toggle:kyc"},
+            ],
+            [
+                {"text": ads_label, "callback_data": "toggle:ads"},
+            ],
+        ]
+        if self.s.ads.is_new:
+            opt1_label = "📦 Opt 1: ON" if self.new_restock.option1_enabled() else "📦 Opt 1: OFF"
+            opt4_label = "🛒 Opt 4: ON" if self.new_restock.option4_enabled() else "🛒 Opt 4: OFF"
+            rows.append([
+                {"text": opt1_label, "callback_data": "toggle:opt1"},
+                {"text": opt4_label, "callback_data": "toggle:opt4"},
+            ])
+            rows.append([
+                {"text": "🔍 Find Cheap Buys Now", "callback_data": "act:findbuys"},
+            ])
+        else:
+            rows.append([
+                {"text": "🔄 Refill Naira Now", "callback_data": "act:refill"},
+            ])
+        return rows
+
+    def dashboard(self, _args: str = "") -> tuple[str, list[list[dict[str, str]]]]:
+        return f"🤖 P2P Bot Dashboard\n\n{self.status_text()}", self.dashboard_buttons()
+
+    def handle_callback(self, data: str, message_id: int) -> str:
+        back_btn = [[{"text": "⬅ Back to Dashboard", "callback_data": "dash:home"}]]
+        if data in ("dash:refresh", "dash:home"):
+            if data == "dash:refresh":
+                self.check_balances(now=True)
+            text, buttons = self.dashboard()
+            if message_id:
+                self.tg.edit_message(message_id, text, buttons)
+            return "Dashboard refreshed" if data == "dash:refresh" else ""
+        if data == "dash:prices":
+            if message_id:
+                self.tg.edit_message(message_id, self.ads.describe(), back_btn)
+            return "Showing ad prices"
+        if data == "toggle:autopilot":
+            if self.autopilot.stopped:
+                self.autopilot.start()
+                toast = "Autopilot resumed"
+            else:
+                self.autopilot.stop()
+                toast = "Autopilot stopped"
+            text, buttons = self.dashboard()
+            if message_id:
+                self.tg.edit_message(message_id, text, buttons)
+            return toast
+        if data == "toggle:kyc":
+            new_state = not self.autopilot.kyc_enabled()
+            self.autopilot.set_kyc(new_state)
+            text, buttons = self.dashboard()
+            if message_id:
+                self.tg.edit_message(message_id, text, buttons)
+            return "KYC check ON" if new_state else "KYC check OFF (mismatch warning only)"
+        if data == "toggle:ads":
+            if self.ads.paused:
+                self.resume_ads()
+                toast = "Ads resumed"
+            else:
+                self.pause_ads()
+                toast = "Ads paused"
+            text, buttons = self.dashboard()
+            if message_id:
+                self.tg.edit_message(message_id, text, buttons)
+            return toast
+        if data == "toggle:opt1":
+            new_state = not self.new_restock.option1_enabled()
+            self.new_restock.set_option1(new_state)
+            text, buttons = self.dashboard()
+            if message_id:
+                self.tg.edit_message(message_id, text, buttons)
+            return f"Option 1 {'ON' if new_state else 'OFF'}"
+        if data == "toggle:opt4":
+            new_state = not self.new_restock.option4_enabled()
+            self.new_restock.set_option4(new_state)
+            text, buttons = self.dashboard()
+            if message_id:
+                self.tg.edit_message(message_id, text, buttons)
+            return f"Option 4 {'ON' if new_state else 'OFF'}"
+        if data == "act:findbuys":
+            report = self.find_buys_now()
+            if message_id:
+                self.tg.edit_message(message_id, report, back_btn)
+            return "Scanned merchant SELL ads"
+        if data == "act:refill":
+            report = self.refill_now()
+            if message_id:
+                self.tg.edit_message(message_id, report, back_btn)
+            return "Checked naira refill"
+        return ""
+
     def run_forever(self) -> None:
-        self.tg.send(f"🤖 Bot started. {self.status_text()}")
+        self.tg.send(f"🤖 Bot started.\n\n{self.status_text()}", buttons=self.dashboard_buttons())
         commands = {
-            "/status": self.status_text,
-            "/balance": self.status_text,
+            "/start": self.dashboard,
+            "/menu": self.dashboard,
+            "/status": self.dashboard,
+            "/balance": self.dashboard,
             "/prices": lambda _args="": self.ads.describe(),
             "/pause": self.pause_ads,
             "/resume": self.resume_ads,
@@ -387,6 +493,7 @@ class Bot:
             "/kyc": self.toggle_kyc,
             "/findbuys": self.find_buys_now,
             "/help": lambda _args="": (
+                "/start, /menu: interactive dashboard with inline buttons\n"
                 "/status: balances, mode, advertiser level, toggles\n"
                 "/stop, /go: halt or resume ALL automatic releases, payments and refills\n"
                 "/release ID: release a SELL order the bot held back\n"
@@ -410,7 +517,7 @@ class Bot:
                     sell_hint = self.ads.last_plan.sell_price if self.ads.last_plan else None
                     self.new_restock.tick(self.naira_balance, self.usdt_balance,
                                           fallback_sell_price=sell_hint)
-                self.tg.handle_commands(commands)
+                self.tg.handle_commands(commands, on_callback=self.handle_callback)
             except Exception as exc:  # keep running; tell the owner
                 log.exception("Loop error")
                 self.db.log("error", repr(exc))
