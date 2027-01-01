@@ -140,10 +140,16 @@ def _num(value: Decimal) -> str:
     return f"{value.normalize():f}"
 
 
+# Bybit personal ad status codes: 10 = online, 20 = offline/hidden, 30 = completed.
+AD_STATUS_ONLINE = "10"
+AD_STATUS_HIDDEN = "20"
+
+
 def update_body(detail: dict[str, Any], price: Decimal | None, max_amount: Decimal | None,
-                action: str = "MODIFY") -> dict[str, Any]:
-    """Re-send the ad as it is, changing only price and max amount."""
+                action: str = "MODIFY", quantity: Decimal | None = None) -> dict[str, Any]:
+    """Re-send the ad as it is, changing only price, max amount, and/or USDT quantity."""
     payment_ids = [str(t.get("id")) for t in detail.get("paymentTerms") or [] if t.get("id") is not None]
+    qty = _num(quantity) if quantity is not None else str(detail.get("lastQuantity") or detail.get("quantity"))
     return {
         "id": str(detail["id"]),
         "priceType": str(detail.get("priceType", FIXED_PRICE)),
@@ -155,9 +161,18 @@ def update_body(detail: dict[str, Any], price: Decimal | None, max_amount: Decim
         "tradingPreferenceSet": detail.get("tradingPreferenceSet") or {},
         "paymentIds": payment_ids,
         "actionType": action,
-        "quantity": str(detail.get("lastQuantity") or detail.get("quantity")),
+        "quantity": qty,
         "paymentPeriod": str(detail.get("paymentPeriod", "15")),
     }
+
+
+def target_sell_quantity(usdt_balance: Decimal, configured: Decimal) -> Decimal | None:
+    """USDT quantity to set in Transaction settings when editing a SELL ad."""
+    if usdt_balance <= 0:
+        return None
+    qty = min(configured, usdt_balance) if configured > 0 else usdt_balance
+    qty = qty.quantize(CENT, ROUND_DOWN)
+    return qty if qty > 0 else None
 
 
 class AdManager:
@@ -197,10 +212,19 @@ class AdManager:
         return True, ""
 
     def _my_ads(self) -> dict[int, dict[str, Any]]:
+        """Pick one ad per side, preferring online (10), then hidden/offline (20)."""
         ads: dict[int, dict[str, Any]] = {}
+        priority = {AD_STATUS_ONLINE: 0, AD_STATUS_HIDDEN: 1}
         for ad in self.bybit.my_ads():
-            if ad.get("tokenId") == self.cfg.token and ad.get("currencyId") == self.cfg.currency:
-                ads.setdefault(int(ad["side"]), ad)
+            if ad.get("tokenId") != self.cfg.token or ad.get("currencyId") != self.cfg.currency:
+                continue
+            status = str(ad.get("status", AD_STATUS_ONLINE))
+            rank = priority.get(status, 2)
+            if rank == 2 and "status" in ad:
+                continue  # skip completed/deleted ads
+            side = int(ad["side"])
+            if side not in ads or rank < priority.get(str(ads[side].get("status", AD_STATUS_ONLINE)), 2):
+                ads[side] = ad
         return ads
 
     def tick(self, naira_balance: Decimal | None, usdt_balance: Decimal | None, now: bool = False) -> None:
@@ -222,6 +246,51 @@ class AdManager:
         except (BybitError, requests.RequestException, KeyError) as exc:
             log.warning("Ad update failed: %s", exc)
             self.db.log("ads_error", repr(exc))
+
+    def edit_sell_ad(self, usdt_balance: Decimal | None, usdt_override: Decimal | None = None,
+                     relist: bool = False) -> str:
+        """Edit the current SELL ad (online or hidden) with the latest fixed price and USDT quantity."""
+        ok, why = self.enabled()
+        if not ok:
+            return why
+        if usdt_balance is None:
+            return "Waiting for the first Bybit USDT balance check."
+        try:
+            if self._user_id is None:
+                self._user_id = self.bybit.my_user_id()
+            mine = self._my_ads()
+            if SIDE_SELL not in mine:
+                return f"No online or hidden SELL ad found for {self.cfg.token}/{self.cfg.currency}."
+            sell_detail = self.bybit.ad_detail(str(mine[SIDE_SELL]["id"]))
+            sell_items = self.bybit.online_ads(self.cfg.token, self.cfg.currency, SIDE_SELL)
+            p = plan(
+                self.cfg,
+                competitor_prices(sell_items, self._user_id, self.cfg.min_competitor_usdt, SIDE_SELL),
+                [],
+                self.naira_low, Decimal("0"), usdt_balance, self.naira_low, self.usdt_low,
+                Decimal("0"),
+                new_cfg=self.new_cfg,
+                use_option4_spread=self._use_option4_spread() if self.cfg.is_new else None,
+            )
+            qty_target = (usdt_override.quantize(CENT, ROUND_DOWN)
+                          if usdt_override is not None and usdt_override > 0
+                          else target_sell_quantity(usdt_balance, self.cfg.sell_ad_usdt))
+            if str(sell_detail.get("priceType", FIXED_PRICE)) != FIXED_PRICE:
+                return "SELL ad uses a floating price; switch it to a fixed price for editing."
+            is_hidden = str(sell_detail.get("status", AD_STATUS_ONLINE)) == AD_STATUS_HIDDEN
+            action = "ACTIVE" if (relist and is_hidden) else "MODIFY"
+            new_price = p.sell_price if p.sell_price is not None else Decimal(str(sell_detail["price"]))
+            self.bybit.update_ad(update_body(sell_detail, new_price, None, action=action, quantity=qty_target))
+            if relist and is_hidden:
+                self.db.set_flag(f"ads:offline:{sell_detail['id']}", "0")
+            state_note = "relisted → online" if action == "ACTIVE" else ("kept hidden" if is_hidden else "online")
+            qty_note = _num(qty_target) if qty_target is not None else "unchanged"
+            msg = f"✏️ SELL ad {sell_detail['id']} updated: price ₦{_num(new_price)}, USDT {qty_note} ({state_note})."
+            self.db.log("ad_update", msg)
+            return msg
+        except (BybitError, requests.RequestException, KeyError) as exc:
+            log.warning("Manual SELL ad edit failed: %s", exc)
+            return f"❗ Failed to edit SELL ad: {exc}"
 
     def _run(self, naira_balance: Decimal, usdt_balance: Decimal) -> None:
         if self._user_id is None:
@@ -246,9 +315,10 @@ class AdManager:
             use_option4_spread=self._use_option4_spread() if self.cfg.is_new else None,
         )
         self.last_plan = p
+        sell_qty = target_sell_quantity(usdt_balance, self.cfg.sell_ad_usdt) if sell_detail else None
         changes = []
         if sell_detail:
-            changes += self._apply(SIDE_SELL, sell_detail, p.sell_price, None, p.sell_online)
+            changes += self._apply(SIDE_SELL, sell_detail, p.sell_price, None, p.sell_online, quantity=sell_qty)
         elif self.cfg.is_new:
             changes.append(f"No SELL ad found on your Bybit account for {self.cfg.token}/{self.cfg.currency}.")
         if buy_detail:
@@ -267,13 +337,16 @@ class AdManager:
         self.tg.send(f"{prefix}\n{message}")
 
     def _apply(self, side: int, detail: dict[str, Any], price: Decimal | None,
-               max_amount: Decimal | None, online: bool) -> list[str]:
+               max_amount: Decimal | None, online: bool,
+               quantity: Decimal | None = None) -> list[str]:
         name = "SELL" if side == SIDE_SELL else "BUY"
         ad_id = str(detail["id"])
         if str(detail.get("priceType", FIXED_PRICE)) != FIXED_PRICE:
             return [f"{name} ad uses a floating price; switch it to a fixed price for repricing."]
         offline_key = f"ads:offline:{ad_id}"
-        is_offline = self.db.get_flag(offline_key) == "1"
+        bot_offline = self.db.get_flag(offline_key) == "1"
+        bybit_hidden = str(detail.get("status", AD_STATUS_ONLINE)) == AD_STATUS_HIDDEN
+        is_offline = bot_offline or bybit_hidden
 
         if not online:
             if is_offline:
@@ -286,21 +359,32 @@ class AdManager:
 
         current_price = Decimal(str(detail["price"]))
         current_max = Decimal(str(detail["maxAmount"]))
+        current_qty = Decimal(str(detail.get("lastQuantity") or detail.get("quantity") or "0"))
         new_price = price if price is not None and abs(price - current_price) >= self.cfg.price_step else None
         new_max = max_amount if max_amount is not None and max_amount != current_max else None
-        if not is_offline and new_price is None and new_max is None:
+        new_qty = (quantity if quantity is not None and abs(quantity - current_qty) >= CENT else None)
+
+        # Relist automatically if the bot itself took it offline, or if AUTO_RELIST_HIDDEN=true.
+        should_relist = bot_offline or (bybit_hidden and self.cfg.auto_relist_hidden)
+        if not should_relist and new_price is None and new_max is None and new_qty is None:
             return []
 
         lines = []
-        if is_offline:
+        if should_relist:
             lines.append(f"{name} ad → back online")
+        elif bybit_hidden:
+            lines.append(f"{name} ad is hidden (updating while hidden; /relist to go live)")
         if new_price is not None:
             lines.append(f"{name} price ₦{current_price} → ₦{new_price}")
         if new_max is not None:
             lines.append(f"{name} max order ₦{current_max} → ₦{new_max}")
+        if new_qty is not None:
+            lines.append(f"{name} USDT quantity {current_qty} → {_num(new_qty)}")
         if self.cfg.auto_ads:
-            self.bybit.update_ad(update_body(detail, new_price, new_max, "ACTIVE" if is_offline else "MODIFY"))
-            self.db.set_flag(offline_key, "0")
+            action = "ACTIVE" if should_relist else "MODIFY"
+            self.bybit.update_ad(update_body(detail, new_price, new_max, action, quantity=new_qty))
+            if should_relist:
+                self.db.set_flag(offline_key, "0")
             self.db.log("ad_update", "; ".join(lines))
         return lines
 
@@ -314,8 +398,10 @@ class AdManager:
         mode = "applying automatically" if self.cfg.auto_ads else "suggesting only (AUTO_ADS off)"
         if self.cfg.is_new:
             spread_state = "ON" if self._use_option4_spread() else "OFF"
+            qty_mode = f"{self.cfg.sell_ad_usdt} USDT max" if self.cfg.sell_ad_usdt > 0 else "auto (Funding balance)"
             return (f"Ads (NEW advertiser): {mode}\n"
                     f"SELL target ₦{p.sell_price} ({'online' if p.sell_online else 'paused'})\n"
+                    f"SELL USDT qty: {qty_mode}\n"
                     f"SELL min: ₦{self.new_cfg.sell_min_price} | Option 4 spread: ₦{self.new_cfg.min_spread} ({spread_state})\n"
                     f"BUY ad: disabled (NEW advertiser level)\n" + "\n".join(p.notes))
         return (f"Ads (REGULAR advertiser): {mode}\nSELL target ₦{p.sell_price}\nBUY target ₦{p.buy_price} "

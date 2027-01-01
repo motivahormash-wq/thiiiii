@@ -93,6 +93,8 @@ Only your own chat is answered.
 | `/option4 on\|off` | Toggle taker restock assist & spread guard (NEW mode) |
 | `/findbuys` | Scan other merchants' SELL ads now for profitable buy-backs |
 | `/kyc on\|off` | Toggle strict KYC name checking on payments and releases |
+| `/editad [USDT]` | Edit current SELL ad (online or hidden) with fixed price & USDT qty |
+| `/relist [USDT]` | Edit current SELL ad price & USDT qty and bring a hidden ad online |
 | `/prices`, `/pause`, `/resume` | Ad pricing plan; stop or restart ad changes |
 
 ## Ad pricing and inventory
@@ -128,6 +130,14 @@ If your Bybit P2P account is **New** (SELL ads only), set
 
 Your ads must use a **fixed price** for repricing; the bot leaves floating-price
 ads alone and tells you.
+
+### Editing hidden ads and USDT quantity
+
+The bot can find and edit both online (`status=10`) and hidden/offline (`status=20`)
+SELL ads, updating **both** the fixed price and the Transaction settings USDT value:
+- `SELL_AD_USDT=0` (default): sets the SELL ad USDT quantity to your live Bybit Funding balance. Set a positive number to cap it at that amount (still capped by your live balance).
+- `AUTO_RELIST_HIDDEN=false` (default): keeps a hidden ad hidden (`MODIFY`) when updating its price and USDT quantity. Set to `true` to bring hidden ads back online automatically (`ACTIVE`), or use `/relist [USDT]` / the **Relist Ad** dashboard button.
+- `/editad [USDT]` (or **Edit Ad** button): updates the current SELL ad immediately while keeping a hidden ad hidden.
 
 ## Safety rules built in
 

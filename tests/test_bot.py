@@ -364,3 +364,74 @@ def test_telegram_handle_commands_ignores_other_chats_and_handles_callbacks():
     assert [p[0] for p in sess.posts] == ["sendMessage", "answerCallbackQuery"]
     assert sess.posts[0][1]["reply_markup"]["inline_keyboard"][0][0]["text"] == "Refresh"
     assert sess.posts[1][1] == {"callback_query_id": "cb_ok", "text": "Done"}
+
+
+def test_edit_and_relist_commands_and_callbacks():
+    from p2pbot.config import AdSettings, NewModeSettings
+
+    class RecordingTelegram(FakeTelegram):
+        def __init__(self):
+            super().__init__()
+            self.edits = []
+
+        def send(self, text, buttons=None):
+            self.sent.append((text, buttons))
+
+        def edit_message(self, message_id, text, buttons=None):
+            self.edits.append((message_id, text, buttons))
+
+    class FakeAdBybit:
+        def __init__(self):
+            self.updates = []
+            self.ad = {"id": "s1", "side": 1, "tokenId": "USDT", "currencyId": "NGN", "status": "20",
+                       "priceType": 0, "price": "1600", "minAmount": "10000", "maxAmount": "500000",
+                       "paymentTerms": [{"id": "1"}], "lastQuantity": "50", "paymentPeriod": 15}
+
+        def my_user_id(self):
+            return "me"
+
+        def my_ads(self):
+            return [self.ad]
+
+        def ad_detail(self, item_id):
+            return self.ad
+
+        def online_ads(self, token, currency, side):
+            return [{"userId": "u1", "price": "1610", "lastQuantity": "500"}]
+
+        def update_ad(self, body):
+            self.updates.append(body)
+
+    bybit = FakeAdBybit()
+    tg = RecordingTelegram()
+    bot = Bot(
+        settings(ads=AdSettings(advertiser_level="new", auto_ads=True),
+                 new_mode=NewModeSettings(sell_min_price=Decimal("1600"), min_spread=Decimal("15"))),
+        bybit=bybit, nomba=FakeNomba(), db=Database(":memory:"), telegram=tg,
+    )
+    bot.usdt_balance = Decimal("120.50")
+
+    _, buttons = bot.dashboard()
+    cbs = [b["callback_data"] for row in buttons for b in row]
+    assert "act:editad" in cbs
+    assert "act:relist" in cbs
+
+    assert "greater than 0" in bot.edit_ad_cmd("0")
+    assert "Usage: /editad" in bot.edit_ad_cmd("abc")
+    assert "greater than 0" in bot.relist_ad_cmd("-5")
+    assert "Usage: /relist" in bot.relist_ad_cmd("bad")
+
+    msg = bot.edit_ad_cmd("75.25")
+    assert "kept hidden" in msg
+    assert bybit.updates[-1]["actionType"] == "MODIFY"
+    assert bybit.updates[-1]["quantity"] == "75.25"
+
+    msg2 = bot.relist_ad_cmd()
+    assert "relisted" in msg2
+    assert bybit.updates[-1]["actionType"] == "ACTIVE"
+    assert bybit.updates[-1]["quantity"] == "120.5"
+
+    assert "Edited SELL ad" in bot.handle_callback("act:editad", 11)
+    assert "relisted" in bot.handle_callback("act:relist", 11).lower()
+    assert len(tg.edits) == 2
+

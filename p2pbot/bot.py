@@ -369,6 +369,28 @@ class Bot:
                                       fallback_sell_price=sell_hint, force=True)
                 or "No restock report right now.")
 
+    def edit_ad_cmd(self, args: str = "") -> str:
+        usdt_override = None
+        if args.strip():
+            try:
+                usdt_override = Decimal(args.strip())
+                if usdt_override <= 0:
+                    return "USDT amount must be greater than 0. Example: /editad 50"
+            except Exception:
+                return "Usage: /editad [USDT_AMOUNT]  (leave blank to use Funding balance)"
+        return self.ads.edit_sell_ad(self.usdt_balance, usdt_override=usdt_override, relist=False)
+
+    def relist_ad_cmd(self, args: str = "") -> str:
+        usdt_override = None
+        if args.strip():
+            try:
+                usdt_override = Decimal(args.strip())
+                if usdt_override <= 0:
+                    return "USDT amount must be greater than 0. Example: /relist 50"
+            except Exception:
+                return "Usage: /relist [USDT_AMOUNT]  (leave blank to use Funding balance)"
+        return self.ads.edit_sell_ad(self.usdt_balance, usdt_override=usdt_override, relist=True)
+
     def dashboard_buttons(self) -> list[list[dict[str, str]]]:
         auto_label = "⏸ Autopilot: ON" if not self.autopilot.stopped else "▶️ Autopilot: STOPPED"
         kyc_label = "🛡 KYC: ON" if self.autopilot.kyc_enabled() else "⚠️ KYC: OFF"
@@ -384,6 +406,7 @@ class Bot:
             ],
             [
                 {"text": ads_label, "callback_data": "toggle:ads"},
+                {"text": "✏️ Edit Ad", "callback_data": "act:editad"},
             ],
         ]
         if self.s.ads.is_new:
@@ -395,10 +418,12 @@ class Bot:
             ])
             rows.append([
                 {"text": "🔍 Find Cheap Buys Now", "callback_data": "act:findbuys"},
+                {"text": "🚀 Relist Ad", "callback_data": "act:relist"},
             ])
         else:
             rows.append([
                 {"text": "🔄 Refill Naira Now", "callback_data": "act:refill"},
+                {"text": "🚀 Relist Ad", "callback_data": "act:relist"},
             ])
         return rows
 
@@ -461,6 +486,16 @@ class Bot:
             if message_id:
                 self.tg.edit_message(message_id, text, buttons)
             return f"Option 4 {'ON' if new_state else 'OFF'}"
+        if data == "act:editad":
+            report = self.edit_ad_cmd()
+            if message_id:
+                self.tg.edit_message(message_id, report, back_btn)
+            return "Edited SELL ad"
+        if data == "act:relist":
+            report = self.relist_ad_cmd()
+            if message_id:
+                self.tg.edit_message(message_id, report, back_btn)
+            return "Updated & relisted SELL ad"
         if data == "act:findbuys":
             report = self.find_buys_now()
             if message_id:
@@ -483,6 +518,8 @@ class Bot:
             "/prices": lambda _args="": self.ads.describe(),
             "/pause": self.pause_ads,
             "/resume": self.resume_ads,
+            "/editad": self.edit_ad_cmd,
+            "/relist": self.relist_ad_cmd,
             "/stop": self.stop_autopilot,
             "/go": self.start_autopilot,
             "/release": self.approve_release,
@@ -495,6 +532,8 @@ class Bot:
             "/help": lambda _args="": (
                 "/start, /menu: interactive dashboard with inline buttons\n"
                 "/status: balances, mode, advertiser level, toggles\n"
+                "/editad [USDT]: edit SELL ad price & USDT qty (keeps hidden if hidden)\n"
+                "/relist [USDT]: edit SELL ad price & USDT qty and bring it online\n"
                 "/stop, /go: halt or resume ALL automatic releases, payments and refills\n"
                 "/release ID: release a SELL order the bot held back\n"
                 "/pay ID: pay a BUY order the bot held back\n"

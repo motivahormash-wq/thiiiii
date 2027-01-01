@@ -25,6 +25,8 @@ def test_env_example_loads_with_safe_defaults(monkeypatch, tmp_path):
     assert s.ads.advertiser_level == "regular"
     assert s.ads.is_new is False
     assert s.ads.sell_min_price == Decimal("0")
+    assert s.ads.sell_ad_usdt == Decimal("0")
+    assert s.ads.auto_relist_hidden is False
     assert s.new_mode.sell_min_price == Decimal("0")
     assert s.new_mode.min_spread == Decimal("15")
     assert s.new_mode.restock_alerts is True
@@ -42,9 +44,13 @@ def test_new_advertiser_level_loads_separate_settings(monkeypatch, tmp_path):
     monkeypatch.setenv("NEW_RESTOCK_ALERTS", "false")
     monkeypatch.setenv("NEW_TAKER_ASSIST", "true")
     monkeypatch.setenv("KYC_NAME_CHECK", "false")
+    monkeypatch.setenv("SELL_AD_USDT", "250")
+    monkeypatch.setenv("AUTO_RELIST_HIDDEN", "true")
     monkeypatch.chdir(tmp_path)
     s = load_settings()
     assert s.ads.is_new is True
+    assert s.ads.sell_ad_usdt == Decimal("250")
+    assert s.ads.auto_relist_hidden is True
     assert s.new_mode.sell_min_price == Decimal("1620")
     assert s.new_mode.min_spread == Decimal("20")
     assert s.new_mode.restock_alerts is False

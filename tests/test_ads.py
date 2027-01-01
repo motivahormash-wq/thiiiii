@@ -1,6 +1,7 @@
 from decimal import Decimal
 
-from p2pbot.ads import AdManager, competitor_prices, plan, target_price, update_body
+from p2pbot.ads import (AD_STATUS_HIDDEN, AD_STATUS_ONLINE, AdManager, competitor_prices,
+                        plan, target_price, target_sell_quantity, update_body)
 from p2pbot.bybit_client import SIDE_BUY, SIDE_SELL
 from p2pbot.config import AdSettings
 from p2pbot.db import Database
@@ -145,6 +146,7 @@ def test_auto_mode_reprices_both_ads():
     m.tick(D("2000000"), D("1000"))
     by_id = {u["id"]: u for u in m.bybit.updates}
     assert by_id["s1"]["price"] == "1601"
+    assert by_id["s1"]["quantity"] == "1000"
     assert by_id["b1"]["price"] == "1579"
     assert by_id["b1"]["maxAmount"] == "1900000"
     assert "Ads updated" in m.tg.sent[-1]
@@ -284,3 +286,85 @@ def test_new_mode_reports_missing_sell_ad():
     m = AdManager(cfg, bybit, Database(":memory:"), FakeTelegram(), D("500000"), D("300"), new_cfg=nc)
     m.tick(D("2000000"), D("1000"))
     assert any("No SELL ad found" in t for t in m.tg.sent)
+
+
+def test_update_body_sets_quantity_and_target_sell_quantity_caps_balance():
+    detail = {"id": 7, "priceType": 0, "premium": "", "price": "1600", "minAmount": "50000",
+              "maxAmount": "2000000", "remark": "", "tradingPreferenceSet": {},
+              "paymentTerms": [{"id": "1"}], "lastQuantity": "800", "paymentPeriod": 15}
+    body = update_body(detail, D("1605"), None, action="ACTIVE", quantity=D("250.50"))
+    assert body["price"] == "1605"
+    assert body["quantity"] == "250.5"
+    assert body["actionType"] == "ACTIVE"
+
+    assert target_sell_quantity(D("0"), D("100")) is None
+    assert target_sell_quantity(D("42.789"), D("0")) == D("42.78")
+    assert target_sell_quantity(D("150"), D("100")) == D("100.00")
+    assert target_sell_quantity(D("60.5"), D("100")) == D("60.50")
+
+
+def test_my_ads_prefers_online_then_hidden_and_skips_completed():
+    from p2pbot.config import NewModeSettings
+    bybit = FakeBybit()
+    bybit.ads = {
+        "done": {"id": "done", "side": 1, "tokenId": "USDT", "currencyId": "NGN", "status": "30",
+                 "priceType": 0, "price": "1600", "minAmount": "10000", "maxAmount": "100000",
+                 "paymentTerms": [{"id": "1"}], "lastQuantity": "100", "paymentPeriod": 15},
+        "hidden": {"id": "hidden", "side": 1, "tokenId": "USDT", "currencyId": "NGN", "status": AD_STATUS_HIDDEN,
+                   "priceType": 0, "price": "1610", "minAmount": "10000", "maxAmount": "100000",
+                   "paymentTerms": [{"id": "1"}], "lastQuantity": "100", "paymentPeriod": 15},
+    }
+    cfg = AdSettings(advertiser_level="new", auto_ads=True, reprice_seconds=0)
+    m = AdManager(cfg, bybit, Database(":memory:"), FakeTelegram(), D("500000"), D("300"),
+                  new_cfg=NewModeSettings(sell_min_price=D("1598"), taker_assist=False))
+    assert m._my_ads()[SIDE_SELL]["id"] == "hidden"
+
+    bybit.ads["online"] = {**bybit.ads["hidden"], "id": "online", "status": AD_STATUS_ONLINE}
+    assert m._my_ads()[SIDE_SELL]["id"] == "online"
+
+    del bybit.ads["hidden"]
+    del bybit.ads["online"]
+    assert SIDE_SELL not in m._my_ads()
+
+
+def test_hidden_sell_ad_updated_while_hidden_and_relisted_when_requested():
+    from p2pbot.config import NewModeSettings
+    bybit = FakeBybit()
+    del bybit.ads["b1"]
+    bybit.ads["s1"]["status"] = AD_STATUS_HIDDEN
+    bybit.ads["s1"]["lastQuantity"] = "100"
+
+    # Default auto_relist_hidden=False: edits price & USDT quantity, keeps ad hidden (MODIFY).
+    cfg = AdSettings(advertiser_level="new", auto_ads=True, reprice_seconds=0, sell_ad_usdt=D("250"))
+    nc = NewModeSettings(sell_min_price=D("1598"), taker_assist=False)
+    m = AdManager(cfg, bybit, Database(":memory:"), FakeTelegram(), D("500000"), D("300"),
+                  new_cfg=nc, option4_enabled=lambda: False)
+    m.tick(D("2000000"), D("500"))
+    assert len(bybit.updates) == 1
+    u = bybit.updates[-1]
+    assert u["actionType"] == "MODIFY"
+    assert u["price"] == "1601"
+    assert u["quantity"] == "250"
+    assert any("kept hidden" in t or "updating while hidden" in t for t in m.tg.sent)
+
+    # auto_relist_hidden=True: updates and brings back online (ACTIVE).
+    cfg_relist = AdSettings(advertiser_level="new", auto_ads=True, reprice_seconds=0,
+                            sell_ad_usdt=D("250"), auto_relist_hidden=True)
+    m2 = AdManager(cfg_relist, bybit, Database(":memory:"), FakeTelegram(), D("500000"), D("300"),
+                   new_cfg=nc, option4_enabled=lambda: False)
+    m2.tick(D("2000000"), D("500"))
+    assert bybit.updates[-1]["actionType"] == "ACTIVE"
+    assert bybit.updates[-1]["quantity"] == "250"
+
+    # Manual edit_sell_ad with override keeps hidden when relist=False, relists when relist=True.
+    msg_edit = m.edit_sell_ad(D("500"), usdt_override=D("125.75"), relist=False)
+    assert bybit.updates[-1]["actionType"] == "MODIFY"
+    assert bybit.updates[-1]["quantity"] == "125.75"
+    assert "kept hidden" in msg_edit
+
+    msg_relist = m.edit_sell_ad(D("500"), usdt_override=D("80"), relist=True)
+    assert bybit.updates[-1]["actionType"] == "ACTIVE"
+    assert bybit.updates[-1]["quantity"] == "80"
+    assert "relisted" in msg_relist
+    assert "SELL USDT qty: 250 USDT max" in m.describe()
+

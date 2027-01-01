@@ -51,6 +51,8 @@ class AdSettings:
     min_competitor_usdt: Decimal = Decimal("50")  # ignore tiny "bait" ads
     naira_buffer: Decimal = Decimal("100000")     # naira the BUY ad never offers
     buy_max_order: Decimal = Decimal("0")         # cap on one BUY order in naira (0 = no cap)
+    sell_ad_usdt: Decimal = Decimal("0")          # USDT quantity for SELL ad (0 = use Funding balance)
+    auto_relist_hidden: bool = False              # True = bring hidden/offline ads back online when updating
     token: str = "USDT"
     currency: str = "NGN"
 
@@ -160,6 +162,8 @@ def load_ad_settings() -> AdSettings:
         min_competitor_usdt=Decimal(_get("MIN_COMPETITOR_USDT", "50")),
         naira_buffer=Decimal(_get("NAIRA_BUFFER", "100000")),
         buy_max_order=Decimal(_get("BUY_MAX_ORDER", "0")),
+        sell_ad_usdt=Decimal(_get("SELL_AD_USDT", "0")),
+        auto_relist_hidden=_bool("AUTO_RELIST_HIDDEN", False),
     )
 
 
