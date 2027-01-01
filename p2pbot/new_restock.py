@@ -107,13 +107,16 @@ class NewModeRestocker:
         self.db.log("option4", "on" if on else "off")
 
     def _reference_sell_price(self, fallback_sell_price: Decimal | None) -> tuple[Decimal | None, str]:
-        avg = self.db.recent_avg_sell_price()
+        avg = self.db.recent_avg_sell_price(statuses=(50,))
         if avg is not None:
             return avg, "avg completed SELL"
-        if fallback_sell_price is not None and fallback_sell_price > 0:
-            return fallback_sell_price, "current SELL ad target"
+        active = self.db.recent_avg_sell_price(statuses=(10, 20))
+        if active is not None:
+            return active, "recent SELL order"
         if self.cfg.sell_min_price > 0:
             return self.cfg.sell_min_price, "NEW_SELL_MIN_PRICE"
+        if fallback_sell_price is not None and fallback_sell_price > 0:
+            return fallback_sell_price, "current SELL ad target"
         return None, ""
 
     def _send_once(self, key: str, text: str, force: bool = False) -> None:

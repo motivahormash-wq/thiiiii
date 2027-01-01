@@ -145,11 +145,16 @@ class Bot:
         elif order.status in (STATUS_CANCELLED, STATUS_FINISHED):
             label = "cancelled" if order.status == STATUS_CANCELLED else "completed"
             payout = self.db.payout(oid) if order.side == SIDE_BUY else None
+            prepaid = self.db.credit_for_order(oid) if order.side == SIDE_SELL else None
             if order.status == STATUS_CANCELLED and payout and payout["status"] not in ("REFUND", "CANCELLED"):
                 self.notify_once(oid, "cancelled_after_pay",
                                  f"🚨 BUY {oid} was CANCELLED but the bot sent ₦{payout['amount']} to "
                                  f"{payout['account_name']} (status {payout['status']}). Contact the seller / "
                                  f"Bybit support now to get the USDT or the money back.")
+            elif order.status == STATUS_CANCELLED and prepaid and (self.db.last_notice(oid) or "").startswith("prepaid:"):
+                self.notify_once(oid, "cancelled_after_credit",
+                                 f"🚨 SELL {oid} was CANCELLED after ₦{prepaid.amount} arrived from "
+                                 f"{prepaid.sender_name!r}. Check Nomba and refund/resolve with the buyer.")
             else:
                 self.notify_once(oid, label, f"Order {oid} {label}.")
         elif order.side == SIDE_SELL:
@@ -159,35 +164,59 @@ class Bot:
 
     def _process_sell(self, order: P2POrder, buyer: str, summary: str) -> None:
         oid = order.order_id
-        if order.status == STATUS_WAITING_BUYER_PAY:
+        last_notice = self.db.last_notice(oid) or ""
+
+        # Release path once buyer clicks Paid on Bybit (status 20).
+        if order.status == STATUS_WAITING_SELLER_RELEASE:
+            if self.autopilot.approved("release", oid):
+                message = self.autopilot.release(order, "Approved by you")
+                self._balances_changed.set()
+                if message:
+                    self.notify_once(oid, "release_approved", message)
+                return
+            if last_notice.startswith("paid:"):
+                return  # already matched and handled/released
+            if last_notice.startswith("prepaid:"):
+                prepaid = self.db.credit_for_order(oid)
+                if prepaid is not None:
+                    reason = f"₦{prepaid.amount} from {prepaid.sender_name!r} matches buyer {order.buyer_real_name!r}"
+                    message = self.autopilot.release(order, reason)
+                    self._balances_changed.set()
+                    if message:
+                        self.notify_once(oid, f"paid:{prepaid.txn_id}", message)
+                    return
+        elif order.status == STATUS_WAITING_BUYER_PAY:
+            if last_notice.startswith("prepaid:") or last_notice.startswith("paid:"):
+                return  # payment already received & claimed; waiting for buyer to mark paid
             self.notify_once(oid, "sell_new", f"🟡 SELL {oid}: {summary} to {buyer}. Waiting for buyer to pay.")
+        else:
             return
-        if order.status != STATUS_WAITING_SELLER_RELEASE:
-            return
-        if self.autopilot.approved("release", oid):
-            message = self.autopilot.release(order, "Approved by you")
-            self._balances_changed.set()
-            if message:
-                self.notify_once(oid, "release_approved", message)
-            return
-        if (self.db.last_notice(oid) or "").startswith("paid:"):
-            return  # already matched; the credit is claimed by this order
+
+        # Match incoming Nomba credits right away — even while status is still waiting for buyer to pay.
         window = self.s.payment_window_minutes * 60
         created = order.created_ms / 1000
         result = match_sell_order(order.amount, order.buyer_real_name, created, window,
                                   self.db.credits_since(created - 600),
-                                  require_name_match=self.autopilot.kyc_enabled())
+                                  require_name_match=self.autopilot.kyc_enabled(),
+                                  amount_tolerance=self.s.payment_amount_tolerance)
         if result.decision == Decision.PAID and result.credit:
             if not self.db.mark_credit_used(result.credit.txn_id, oid):
                 return  # another order claimed it a moment ago; re-check next poll
-            message = self.autopilot.release(order, result.reason)
-            self._balances_changed.set()
-            if message:
-                self.notify_once(oid, f"paid:{result.credit.txn_id}", message)
+            if order.status == STATUS_WAITING_BUYER_PAY:
+                self.notify_once(
+                    oid, f"prepaid:{result.credit.txn_id}",
+                    f"✅ SELL {oid}: payment already received ({result.reason}) before buyer clicked Paid on Bybit. "
+                    f"Claimed for this order — waiting for buyer to mark paid so I can release.",
+                )
+            else:
+                message = self.autopilot.release(order, result.reason)
+                self._balances_changed.set()
+                if message:
+                    self.notify_once(oid, f"paid:{result.credit.txn_id}", message)
         elif result.decision == Decision.REVIEW and result.credit:
             self.notify_once(oid, f"review:{result.credit.txn_id}",
                              f"⚠️ SELL {oid}: {result.reason}")
-        else:
+        elif order.status == STATUS_WAITING_SELLER_RELEASE:
             self.notify_once(oid, "sell_claimed_unpaid",
                              f"⏳ SELL {oid}: buyer {buyer} marked paid, but no matching ₦{order.amount} "
                              f"credit yet. Do NOT release.")
@@ -271,9 +300,7 @@ class Bot:
         self.ads.tick(self.naira_balance, self.usdt_balance, now=True)
         self.refiller.tick(self.naira_balance, self.usdt_balance, now=True)
         if self.s.ads.is_new:
-            sell_hint = self.ads.last_plan.sell_price if self.ads.last_plan else None
-            self.new_restock.tick(self.naira_balance, self.usdt_balance,
-                                  fallback_sell_price=sell_hint, now=True)
+            self.new_restock.tick(self.naira_balance, self.usdt_balance, now=True)
 
     # --- telegram commands ---
 
@@ -384,9 +411,7 @@ class Bot:
         return "⚠️ KYC name check turned OFF: name mismatches will warn instead of blocking (higher third-party fraud risk)."
 
     def find_buys_now(self, _args: str = "") -> str:
-        sell_hint = self.ads.last_plan.sell_price if self.ads.last_plan else None
-        return (self.new_restock.tick(self.naira_balance, self.usdt_balance,
-                                      fallback_sell_price=sell_hint, force=True)
+        return (self.new_restock.tick(self.naira_balance, self.usdt_balance, force=True)
                 or "No restock report right now.")
 
     def edit_ad_cmd(self, args: str = "") -> str:
@@ -659,9 +684,7 @@ class Bot:
                 self.ads.tick(self.naira_balance, self.usdt_balance)
                 self.refiller.tick(self.naira_balance, self.usdt_balance)
                 if self.s.ads.is_new:
-                    sell_hint = self.ads.last_plan.sell_price if self.ads.last_plan else None
-                    self.new_restock.tick(self.naira_balance, self.usdt_balance,
-                                          fallback_sell_price=sell_hint)
+                    self.new_restock.tick(self.naira_balance, self.usdt_balance)
             except Exception as exc:  # keep running; tell the owner
                 log.exception("Loop error")
                 self.db.log("error", repr(exc))

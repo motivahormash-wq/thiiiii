@@ -15,6 +15,8 @@ _IGNORED_WORDS = {"MR", "MRS", "MS", "MISS", "DR", "CHIEF", "ALHAJI", "ALHAJA", 
 
 # A credit can arrive slightly before Bybit records the order (clock skew).
 CLOCK_SKEW_SECONDS = 120
+# Allow rounding kobo up or down to the nearest naira (e.g. ₦7582.71 ↔ ₦7582 or ₦7583).
+DEFAULT_AMOUNT_TOLERANCE = Decimal("0.99")
 
 
 class NameMatch(Enum):
@@ -66,41 +68,54 @@ def compare_names(a: str, b: str) -> NameMatch:
     return NameMatch.NONE
 
 
+def _amount_note(credit_amount: Decimal, order_amount: Decimal) -> str:
+    diff = credit_amount - order_amount
+    if diff == 0:
+        return ""
+    sign = "+" if diff > 0 else "-"
+    return f" (for ₦{order_amount} order, rounded {sign}₦{abs(diff)})"
+
+
 def match_sell_order(order_amount: Decimal, buyer_name: str, order_created_at: float,
                      window_seconds: int, credits: list[Credit],
-                     require_name_match: bool = True) -> MatchResult:
+                     require_name_match: bool = True,
+                     amount_tolerance: Decimal = DEFAULT_AMOUNT_TOLERANCE) -> MatchResult:
     """Find the credit that pays this order.
 
-    Only unused credits of the exact amount, received after the order was
-    opened and inside the payment window, are considered.
+    Only unused credits within `amount_tolerance` of the order amount (default
+    ₦0.99 to handle kobo rounding), received after the order was opened and
+    inside the payment window, are considered.
     """
+    tol = max(amount_tolerance, Decimal("0"))
     earliest = order_created_at - CLOCK_SKEW_SECONDS
     latest = order_created_at + window_seconds
     candidates = sorted(
         (c for c in credits
-         if c.used_by_order is None and c.amount == order_amount and earliest <= c.received_at <= latest),
-        key=lambda c: c.received_at,
+         if c.used_by_order is None and abs(c.amount - order_amount) <= tol and earliest <= c.received_at <= latest),
+        key=lambda c: (abs(c.amount - order_amount), c.received_at),
     )
     if not candidates:
-        return MatchResult(Decision.NOT_PAID, None, "no unused credit of this exact amount in the payment window")
+        return MatchResult(Decision.NOT_PAID, None, "no unused credit matching this amount in the payment window")
 
     for credit in candidates:
         if compare_names(credit.sender_name, buyer_name) in (NameMatch.EXACT, NameMatch.STRONG):
+            note = _amount_note(credit.amount, order_amount)
             return MatchResult(Decision.PAID, credit,
-                               f"₦{credit.amount} from {credit.sender_name!r} matches buyer {buyer_name!r}")
+                               f"₦{credit.amount} from {credit.sender_name!r} matches buyer {buyer_name!r}{note}")
 
     first = candidates[0]
     level = compare_names(first.sender_name, buyer_name)
+    note = _amount_note(first.amount, order_amount)
     if not require_name_match:
         return MatchResult(
             Decision.PAID,
             first,
-            f"₦{first.amount} from {first.sender_name!r} (KYC name check OFF; buyer is {buyer_name!r}, "
+            f"₦{first.amount} from {first.sender_name!r}{note} (KYC name check OFF; buyer is {buyer_name!r}, "
             f"match: {level.value})",
         )
     return MatchResult(
         Decision.REVIEW,
         first,
-        f"₦{first.amount} arrived from {first.sender_name!r} but buyer is {buyer_name!r} "
+        f"₦{first.amount} arrived from {first.sender_name!r}{note} but buyer is {buyer_name!r} "
         f"(name match: {level.value}). Possible third-party payment: do not release without checking.",
     )

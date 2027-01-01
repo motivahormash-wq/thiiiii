@@ -594,4 +594,41 @@ def test_proxy_validation_masking_and_telegram_commands():
     assert len(tg.edits) == 3
 
 
+def test_sell_order_matches_payment_before_buyer_marks_paid():
+    bot = make_bot()
+    # Order opens (status 10) -> initial waiting alert, no credit yet.
+    bot.process_order(sell_order(STATUS_WAITING_BUYER_PAY))
+    assert any("Waiting for buyer to pay" in m for m in bot.tg.sent)
+
+    # Money arrives in Nomba before buyer taps Paid on Bybit.
+    deliver(bot, FIXTURE)
+    bot.process_order(sell_order(STATUS_WAITING_BUYER_PAY))
+    assert any("payment already received" in m for m in bot.tg.sent)
+    assert bot.db.credit_for_order("o1") is not None
+
+    # A second SELL order of the same amount cannot steal the already-claimed credit.
+    second = sell_order(STATUS_WAITING_BUYER_PAY)
+    second.order_id = "o2"
+    bot.process_order(second)
+    assert bot.db.credit_for_order("o2") is None
+
+    # When the buyer finally clicks Paid (status 20), bot immediately uses the claimed credit.
+    bot.process_order(sell_order(STATUS_WAITING_SELLER_RELEASE))
+    assert any("payment confirmed" in m for m in bot.tg.sent)
+    assert not any("Do NOT release" in m for m in bot.tg.sent)
+
+
+def test_sell_order_cancelled_after_prepaid_credit():
+    from p2pbot.bybit_client import STATUS_CANCELLED
+
+    bot = make_bot()
+    deliver(bot, FIXTURE)
+    bot.process_order(sell_order(STATUS_WAITING_BUYER_PAY))
+    assert bot.db.credit_for_order("o1") is not None
+
+    bot.process_order(sell_order(STATUS_CANCELLED))
+    assert any("CANCELLED after ₦10 arrived" in m for m in bot.tg.sent)
+
+
+
 

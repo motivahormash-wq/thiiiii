@@ -21,6 +21,7 @@ def test_env_example_loads_with_safe_defaults(monkeypatch, tmp_path):
     s = load_settings()
     assert s.monitor_only is True
     assert s.bybit_proxy == ""
+    assert s.payment_amount_tolerance == Decimal("0.99")
     assert not (s.auto.auto_release or s.auto.auto_pay or s.refill.auto_refill or s.ads.auto_ads)
     assert s.auto.kyc_name_check is True
     assert s.ads.advertiser_level == "regular"
@@ -48,10 +49,12 @@ def test_new_advertiser_level_loads_separate_settings(monkeypatch, tmp_path):
     monkeypatch.setenv("SELL_AD_USDT", "250")
     monkeypatch.setenv("AUTO_RELIST_HIDDEN", "true")
     monkeypatch.setenv("BYBIT_PROXY", "socks5h://user:pass@1.2.3.4:1080")
+    monkeypatch.setenv("PAYMENT_AMOUNT_TOLERANCE", "2")
     monkeypatch.chdir(tmp_path)
     s = load_settings()
     assert s.ads.is_new is True
     assert s.bybit_proxy == "socks5h://user:pass@1.2.3.4:1080"
+    assert s.payment_amount_tolerance == Decimal("2")
     assert s.ads.sell_ad_usdt == Decimal("250")
     assert s.ads.auto_relist_hidden is True
     assert s.new_mode.sell_min_price == Decimal("1620")

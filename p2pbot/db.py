@@ -132,11 +132,13 @@ class Database:
         rows = self._exec("SELECT status, COUNT(*) AS n FROM orders GROUP BY status")
         return {r["status"]: r["n"] for r in rows}
 
-    def recent_avg_sell_price(self, limit: int = 10) -> Decimal | None:
-        """Weighted average price (naira/USDT) across recent completed SELL orders."""
+    def recent_avg_sell_price(self, limit: int = 10, statuses: tuple[int, ...] = (50,)) -> Decimal | None:
+        """Weighted average price (naira/USDT) across recent SELL orders in the given statuses."""
+        marks = ",".join("?" * len(statuses))
         rows = self._exec(
-            "SELECT amount, quantity FROM orders WHERE side = 1 AND status = 50 ORDER BY updated_at DESC LIMIT ?",
-            (limit,),
+            f"SELECT amount, quantity FROM orders WHERE side = 1 AND status IN ({marks}) "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (*statuses, limit),
         )
         total_naira = Decimal("0")
         total_usdt = Decimal("0")
@@ -173,6 +175,13 @@ class Database:
             (order_id, txn_id),
         )
         return bool(rows)
+
+    def credit_for_order(self, order_id: str) -> Credit | None:
+        rows = self._exec("SELECT * FROM credits WHERE used_by_order = ? LIMIT 1", (order_id,))
+        if not rows:
+            return None
+        r = rows[0]
+        return Credit(r["txn_id"], Decimal(r["amount"]), r["sender_name"], r["received_at"], r["used_by_order"])
 
     def completed_trades_with(self, counterparty: str) -> int:
         rows = self._exec("SELECT COUNT(*) AS n FROM orders WHERE counterparty = ? AND status = 50",

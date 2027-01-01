@@ -150,7 +150,7 @@ SELL ads, updating **both** the fixed price and the Transaction settings USDT va
   goes to you.
 - **One credit pays one order.** A credit is claimed by the first order it
   matches and can't be counted twice. Resent webhooks are ignored.
-- **Exact amount, inside the payment window** (default 30 minutes).
+- **Matching amount (kobo rounding allowed), inside the payment window** (default 30 minutes, `PAYMENT_AMOUNT_TOLERANCE=0.99` so `₦7582.71` matches `₦7582` or `₦7583`; set `0` for exact kobo).
 - **Replay protection.** Webhooks older than 5 minutes are rejected.
 - **Main Bybit key without withdrawals**, locked to the VPS IP. Refill
   withdrawals use a separate key that can only send to whitelisted addresses.

@@ -60,3 +60,38 @@ def test_name_match_is_preferred_over_earlier_stranger():
     result = match_sell_order(Decimal("640000"), "John Doe", ORDER_AT, WINDOW, credits)
     assert result.decision == Decision.PAID
     assert result.credit.txn_id == "buyer"
+
+
+def test_kobo_rounding_matches_within_tolerance_and_prefers_exact():
+    # ₦7,582.71 matches rounded up (₦7,583) or rounded down (₦7,582).
+    up = match_sell_order(Decimal("7582.71"), "Lukman Abubakar", ORDER_AT, WINDOW,
+                          [credit("t_up", "7583.00", "LUKMAN ABUBAKAR")])
+    assert up.decision == Decision.PAID
+    assert up.credit.txn_id == "t_up"
+    assert "rounded +₦0.29" in up.reason
+
+    down = match_sell_order(Decimal("7582.71"), "Lukman Abubakar", ORDER_AT, WINDOW,
+                            [credit("t_dn", "7582.00", "LUKMAN ABUBAKAR")])
+    assert down.decision == Decision.PAID
+    assert down.credit.txn_id == "t_dn"
+    assert "rounded -₦0.71" in down.reason
+
+    # More than ₦0.99 off is rejected.
+    far = match_sell_order(Decimal("7582.71"), "Lukman Abubakar", ORDER_AT, WINDOW,
+                           [credit("t_low", "7581.00", "LUKMAN ABUBAKAR"),
+                            credit("t_high", "7584.00", "LUKMAN ABUBAKAR")])
+    assert far.decision == Decision.NOT_PAID
+
+    # Setting amount_tolerance=0 enforces strict exact kobo matching.
+    strict = match_sell_order(Decimal("7582.71"), "Lukman Abubakar", ORDER_AT, WINDOW,
+                              [credit("t_up", "7583.00", "LUKMAN ABUBAKAR")],
+                              amount_tolerance=Decimal("0"))
+    assert strict.decision == Decision.NOT_PAID
+
+    # When both rounded (earlier) and exact (later) credits exist, exact wins.
+    both = match_sell_order(Decimal("7582.71"), "Lukman Abubakar", ORDER_AT, WINDOW,
+                            [credit("rounded", "7583.00", "LUKMAN ABUBAKAR", offset=20),
+                             credit("exact", "7582.71", "LUKMAN ABUBAKAR", offset=60)])
+    assert both.decision == Decision.PAID
+    assert both.credit.txn_id == "exact"
+

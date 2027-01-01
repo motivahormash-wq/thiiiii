@@ -127,6 +127,7 @@ class Settings:
     monitor_only: bool
 
     bybit_proxy: str = ""
+    payment_amount_tolerance: Decimal = Decimal("0.99")
     ads: AdSettings = AdSettings()
     auto: AutoSettings = AutoSettings()
     refill: RefillSettings = RefillSettings()
@@ -219,6 +220,7 @@ def load_settings() -> Settings:
         usdt_low_threshold=Decimal(_get("USDT_LOW_THRESHOLD", "300")),
         monitor_only=_bool("MONITOR_ONLY", True),
         bybit_proxy=_get("BYBIT_PROXY", "").strip(),
+        payment_amount_tolerance=Decimal(_get("PAYMENT_AMOUNT_TOLERANCE", "0.99")),
         ads=load_ad_settings(),
         auto=load_auto_settings(),
         refill=load_refill_settings(),

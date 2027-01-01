@@ -137,3 +137,34 @@ def test_kyc_toggle_controls_buy_payout_block():
     ap_off = Autopilot(AutoSettings(auto_pay=True, kyc_name_check=False), False, FakeBybitMarkPaid(), NombaMismatch(), Database(":memory:"))
     key2, msg2 = ap_off.handle_buy(order)
     assert key2 == "paid_marked"
+
+
+def test_option4_ignores_circular_spread_guard_target():
+    from p2pbot.bybit_client import STATUS_WAITING_SELLER_RELEASE
+
+    db = Database(":memory:")
+    # Active SELL order at ₦1471.00 (not yet status 50), like right after auto-release.
+    db.upsert_order("s1", SIDE_SELL, STATUS_WAITING_SELLER_RELEASE, D("25000"), D("16.9952"), D("1471"), "Buyer", 1000)
+    ads = [
+        {"userId": "u1", "nickName": "MENTIS_EXCHANGE", "price": "1471.89", "lastQuantity": "67.86",
+         "minAmount": "4500", "maxAmount": "7000"},
+    ]
+    tg = FakeTelegram()
+    bybit = FakeBybit(ads)
+    cfg = NewModeSettings(sell_min_price=D("1470"), min_spread=D("15"),
+                          restock_alerts=True, taker_assist=True, check_seconds=60)
+    restocker = NewModeRestocker(cfg, True, D("5"), bybit, db, tg, usdt_low_threshold=D("300"))
+    # Passing circular spread-guard target ₦1486.89 must NOT make ₦1471.89 look profitable.
+    report = restocker.tick(D("60700"), D("0"), fallback_sell_price=D("1486.89"), force=True)
+    assert "No merchant SELL ads at or below ₦1456.00" in report
+    assert "recent SELL order" in report
+    assert "MENTIS_EXCHANGE" not in report
+    assert "1486.89" not in report
+
+    # With no completed or active SELL orders, NEW_SELL_MIN_PRICE beats fallback_sell_price.
+    db_empty = Database(":memory:")
+    restocker2 = NewModeRestocker(cfg, True, D("5"), bybit, db_empty, FakeTelegram(), usdt_low_threshold=D("300"))
+    report2 = restocker2.tick(D("60700"), D("0"), fallback_sell_price=D("1486.89"), force=True)
+    assert "NEW_SELL_MIN_PRICE" in report2
+    assert "1486.89" not in report2
+
