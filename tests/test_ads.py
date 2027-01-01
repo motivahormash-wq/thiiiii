@@ -382,7 +382,11 @@ def test_update_body_sanitizes_nones_payments_and_trading_prefs():
         "paymentTerms": [],
         "payments": ["6558", "6558", "7001"],
         "lastQuantity": "100",
-        "tradingPreferenceSet": {"isKyc": True, "isEmail": False, "nationalLimit": None, "readOnlyExtra": "drop"},
+        "tradingPreferenceSet": {
+            "isKyc": True, "isEmail": False, "registerTimeThreshold": 15,
+            "hasSingleUserOrderLimit": 0, "singleUserOrderLimit": 0,
+            "nationalLimit": None, "readOnlyExtra": "drop",
+        },
     }
     body = update_body(detail, D("1605"), None)
     assert body["priceType"] == "0"
@@ -390,7 +394,13 @@ def test_update_body_sanitizes_nones_payments_and_trading_prefs():
     assert body["remark"] == ""
     assert body["paymentPeriod"] == "15"
     assert body["paymentIds"] == ["6558", "7001"]
-    assert body["tradingPreferenceSet"] == {"isKyc": 1, "isEmail": 0}
+    assert body["tradingPreferenceSet"] == {
+        "isKyc": "1",
+        "isEmail": "0",
+        "registerTimeThreshold": "15",
+        "hasSingleUserOrderLimit": "0",
+        "singleUserOrderLimit": "0",
+    }
 
 
 def test_sell_ad_clamps_max_amount_and_warns_when_below_min_amount():

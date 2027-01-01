@@ -159,6 +159,8 @@ _TRADING_PREF_KEYS = (
     "hasOrderFinishNumberDay30",
     "hasCompleteRateDay30",
     "hasNationalLimit",
+    "hasSingleUserOrderLimit",
+    "singleUserOrderLimit",
 )
 
 
@@ -179,15 +181,16 @@ def _clean_payment_ids(detail: dict[str, Any]) -> list[str]:
     return ids
 
 
-def _clean_trading_preferences(raw: Any) -> dict[str, Any]:
+def _clean_trading_preferences(raw: Any) -> dict[str, str]:
+    """Bybit /v5/p2p/item/update validates tradingPreferenceSet values as strings."""
     if not isinstance(raw, dict):
         return {}
-    cleaned: dict[str, Any] = {}
+    cleaned: dict[str, str] = {}
     for key in _TRADING_PREF_KEYS:
         if key not in raw or raw[key] is None:
             continue
         val = raw[key]
-        cleaned[key] = int(val) if isinstance(val, bool) else val
+        cleaned[key] = str(int(val)) if isinstance(val, bool) else str(val)
     return cleaned
 
 
