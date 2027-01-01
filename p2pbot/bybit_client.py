@@ -73,7 +73,9 @@ def unwrap(path: str, data: dict[str, Any]) -> dict[str, Any]:
     if code is None:
         raise BybitError(f"{path}: unexpected reply {str(data)[:300]}")
     if str(code) != "0":
-        raise BybitError(f"{path}: error {code}: {message}")
+        ext = data.get("retExtInfo") or data.get("ret_ext_info") or {}
+        extra = f" ({ext})" if ext else ""
+        raise BybitError(f"{path}: error {code}: {message}{extra}")
     return data.get("result") or {}
 
 
@@ -112,27 +114,73 @@ def parse_order(raw: dict[str, Any]) -> P2POrder:
 
 
 class BybitP2PClient:
+    # Bybit P2P endpoints have strict per-second rate limits; space these calls out.
+    _MIN_INTERVAL = {
+        "/v5/p2p/item/online": 1.5,
+        "/v5/p2p/item/update": 2.0,
+    }
+    _ONLINE_CACHE_TTL = 15.0
+
     def __init__(self, api_key: str, api_secret: str, base_url: str, monitor_only: bool = True,
-                 session: requests.Session | None = None):
+                 session: requests.Session | None = None,
+                 sleep_fn=time.sleep, clock_fn=time.monotonic):
         self.api_key = api_key
         self.api_secret = api_secret
         self.base_url = base_url.rstrip("/")
         self.monitor_only = monitor_only
         self.http = session or requests.Session()
+        self._sleep = sleep_fn
+        self._clock = clock_fn
+        self._last_call: dict[str, float] = {}
+        self._online_cache: dict[tuple[str, str, int], tuple[float, list[dict[str, Any]]]] = {}
 
-    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+    def _throttle(self, path: str) -> None:
+        min_gap = self._MIN_INTERVAL.get(path, 0.0)
+        if min_gap <= 0:
+            return
+        last = self._last_call.get(path)
+        if last is not None:
+            wait = min_gap - (self._clock() - last)
+            if wait > 0:
+                self._sleep(wait)
+        self._last_call[path] = self._clock()
+
+    def _retry_delay_on_rate_limit(self, resp: Any) -> float:
+        headers = getattr(resp, "headers", None) or {}
+        reset_ms = headers.get("X-Bapi-Limit-Reset-Timestamp") or headers.get("x-bapi-limit-reset-timestamp")
+        if reset_ms:
+            try:
+                delay = (float(reset_ms) / 1000.0) - time.time() + 0.25
+                return max(1.0, min(delay, 5.0))
+            except (TypeError, ValueError):
+                pass
+        return 2.0
+
+    def _post(self, path: str, body: dict[str, Any], retry_rate_limit: bool = True) -> dict[str, Any]:
         payload = json.dumps(body, separators=(",", ":"))
-        timestamp = str(int(time.time() * 1000))
-        headers = {
-            "Content-Type": "application/json",
-            "X-BAPI-API-KEY": self.api_key,
-            "X-BAPI-TIMESTAMP": timestamp,
-            "X-BAPI-RECV-WINDOW": RECV_WINDOW,
-            "X-BAPI-SIGN": sign(self.api_secret, timestamp, self.api_key, RECV_WINDOW, payload),
-        }
-        resp = self.http.post(self.base_url + path, data=payload, headers=headers, timeout=15)
-        resp.raise_for_status()
-        return unwrap(path, resp.json())
+        for attempt in range(2):
+            if attempt == 0:
+                self._throttle(path)
+            else:
+                self._last_call[path] = self._clock()
+            timestamp = str(int(time.time() * 1000))
+            headers = {
+                "Content-Type": "application/json",
+                "X-BAPI-API-KEY": self.api_key,
+                "X-BAPI-TIMESTAMP": timestamp,
+                "X-BAPI-RECV-WINDOW": RECV_WINDOW,
+                "X-BAPI-SIGN": sign(self.api_secret, timestamp, self.api_key, RECV_WINDOW, payload),
+            }
+            resp = self.http.post(self.base_url + path, data=payload, headers=headers, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+            code = str(data.get("retCode", data.get("ret_code", "")))
+            if code == "10006" and retry_rate_limit and attempt == 0:
+                self._sleep(self._retry_delay_on_rate_limit(resp))
+                self._last_call[path] = self._clock()
+                continue
+            return unwrap(path, data)
+        raise BybitError(f"{path}: exceeded rate limit retries")
 
     def _get(self, path: str, params: dict[str, str]) -> dict[str, Any]:
         query = "&".join(f"{k}={v}" for k, v in params.items())
@@ -179,8 +227,15 @@ class BybitP2PClient:
 
     def online_ads(self, token: str, currency: str, side: int) -> list[dict[str, Any]]:
         """Everyone's live ads on one side. side 0 = ads that buy USDT, 1 = ads that sell USDT."""
+        key = (token, currency, int(side))
+        cached = self._online_cache.get(key)
+        now = self._clock()
+        if cached is not None and now - cached[0] < self._ONLINE_CACHE_TTL:
+            return cached[1]
         body = {"tokenId": token, "currencyId": currency, "side": str(side), "page": "1", "size": "30"}
-        return self._post("/v5/p2p/item/online", body).get("items") or []
+        items = self._post("/v5/p2p/item/online", body).get("items") or []
+        self._online_cache[key] = (self._clock(), items)
+        return items
 
     def update_ad(self, body: dict[str, Any]) -> None:
         """Edit (actionType MODIFY) or relist (actionType ACTIVE) an ad. Changes

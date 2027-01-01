@@ -368,3 +368,52 @@ def test_hidden_sell_ad_updated_while_hidden_and_relisted_when_requested():
     assert "relisted" in msg_relist
     assert "SELL USDT qty: 250 USDT max" in m.describe()
 
+
+def test_update_body_sanitizes_nones_payments_and_trading_prefs():
+    detail = {
+        "id": 9,
+        "priceType": None,
+        "premium": None,
+        "price": "1600",
+        "minAmount": "10000",
+        "maxAmount": "500000",
+        "remark": None,
+        "paymentPeriod": None,
+        "paymentTerms": [],
+        "payments": ["6558", "6558", "7001"],
+        "lastQuantity": "100",
+        "tradingPreferenceSet": {"isKyc": True, "isEmail": False, "nationalLimit": None, "readOnlyExtra": "drop"},
+    }
+    body = update_body(detail, D("1605"), None)
+    assert body["priceType"] == "0"
+    assert body["premium"] == ""
+    assert body["remark"] == ""
+    assert body["paymentPeriod"] == "15"
+    assert body["paymentIds"] == ["6558", "7001"]
+    assert body["tradingPreferenceSet"] == {"isKyc": 1, "isEmail": 0}
+
+
+def test_sell_ad_clamps_max_amount_and_warns_when_below_min_amount():
+    from p2pbot.config import NewModeSettings
+    bybit = FakeBybit()
+    del bybit.ads["b1"]
+    bybit.ads["s1"]["minAmount"] = "10000"
+    bybit.ads["s1"]["maxAmount"] = "1000000"
+    bybit.ads["s1"]["lastQuantity"] = "50"
+    cfg = AdSettings(advertiser_level="new", auto_ads=True, reprice_seconds=0)
+    nc = NewModeSettings(sell_min_price=D("1598"), taker_assist=False)
+    m = AdManager(cfg, bybit, Database(":memory:"), FakeTelegram(), D("500000"), D("300"),
+                  new_cfg=nc, option4_enabled=lambda: False)
+    msg = m.edit_sell_ad(D("22.1563"))
+    assert "max ₦35462" in msg
+    assert bybit.updates[-1]["quantity"] == "22.15"
+    assert bybit.updates[-1]["maxAmount"] == "35462"
+
+    # When total USDT value is below minAmount, refuse to send an invalid update and warn clearly.
+    bybit.ads["s1"]["minAmount"] = "50000"
+    updates_before = len(bybit.updates)
+    msg_low = m.edit_sell_ad(D("22.1563"))
+    assert "below your ad's minAmount" in msg_low
+    assert len(bybit.updates) == updates_before
+
+

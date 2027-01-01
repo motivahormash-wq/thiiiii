@@ -9,6 +9,7 @@ Every REPRICE_SECONDS the manager:
   5. applies the changes (AUTO_ADS on) or suggests them on Telegram (off).
 """
 
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -145,25 +146,98 @@ AD_STATUS_ONLINE = "10"
 AD_STATUS_HIDDEN = "20"
 
 
+_TRADING_PREF_KEYS = (
+    "hasUnPostAd",
+    "isKyc",
+    "isEmail",
+    "isMobile",
+    "hasRegisterTime",
+    "registerTimeThreshold",
+    "orderFinishNumberDay30",
+    "completeRateDay30",
+    "nationalLimit",
+    "hasOrderFinishNumberDay30",
+    "hasCompleteRateDay30",
+    "hasNationalLimit",
+)
+
+
+def _clean_payment_ids(detail: dict[str, Any]) -> list[str]:
+    ids: list[str] = []
+    for term in detail.get("paymentTerms") or []:
+        if isinstance(term, dict) and term.get("id") is not None:
+            pid = str(term["id"]).strip()
+            if pid and pid not in ids:
+                ids.append(pid)
+    if not ids:
+        for raw in detail.get("payments") or detail.get("paymentIds") or []:
+            if raw is None:
+                continue
+            pid = str(raw.get("id") if isinstance(raw, dict) else raw).strip()
+            if pid and pid not in ids:
+                ids.append(pid)
+    return ids
+
+
+def _clean_trading_preferences(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, Any] = {}
+    for key in _TRADING_PREF_KEYS:
+        if key not in raw or raw[key] is None:
+            continue
+        val = raw[key]
+        cleaned[key] = int(val) if isinstance(val, bool) else val
+    return cleaned
+
+
+def _str_or(value: Any, default: str = "") -> str:
+    return default if value is None else str(value)
+
+
 def update_body(detail: dict[str, Any], price: Decimal | None, max_amount: Decimal | None,
                 action: str = "MODIFY", quantity: Decimal | None = None) -> dict[str, Any]:
     """Re-send the ad as it is, changing only price, max amount, and/or USDT quantity."""
-    payment_ids = [str(t.get("id")) for t in detail.get("paymentTerms") or [] if t.get("id") is not None]
-    qty = _num(quantity) if quantity is not None else str(detail.get("lastQuantity") or detail.get("quantity"))
+    payment_ids = _clean_payment_ids(detail)
+    raw_qty = detail.get("lastQuantity") if detail.get("lastQuantity") not in (None, "") else detail.get("quantity")
+    qty = _num(quantity) if quantity is not None else _str_or(raw_qty, "0")
+    price_type = _str_or(detail.get("priceType"), FIXED_PRICE) or FIXED_PRICE
+    premium = _str_or(detail.get("premium"), "")
+    remark = _str_or(detail.get("remark"), "")
+    period = _str_or(detail.get("paymentPeriod"), "15") or "15"
+    min_amt = _str_or(detail.get("minAmount"), "0")
+    max_amt = _num(max_amount) if max_amount is not None else _str_or(detail.get("maxAmount"), "0")
     return {
         "id": str(detail["id"]),
-        "priceType": str(detail.get("priceType", FIXED_PRICE)),
-        "premium": str(detail.get("premium", "")),
-        "price": _num(price) if price is not None else str(detail["price"]),
-        "minAmount": str(detail["minAmount"]),
-        "maxAmount": _num(max_amount) if max_amount is not None else str(detail["maxAmount"]),
-        "remark": detail.get("remark", ""),
-        "tradingPreferenceSet": detail.get("tradingPreferenceSet") or {},
+        "priceType": price_type,
+        "premium": premium,
+        "price": _num(price) if price is not None else _str_or(detail.get("price"), "0"),
+        "minAmount": min_amt,
+        "maxAmount": max_amt,
+        "remark": remark,
+        "tradingPreferenceSet": _clean_trading_preferences(detail.get("tradingPreferenceSet")),
         "paymentIds": payment_ids,
         "actionType": action,
         "quantity": qty,
-        "paymentPeriod": str(detail.get("paymentPeriod", "15")),
+        "paymentPeriod": period,
     }
+
+
+def _clamp_sell_max_amount(detail: dict[str, Any], price: Decimal, quantity: Decimal | None) -> tuple[Decimal | None, str | None]:
+    """Ensure a SELL ad's maxAmount does not exceed quantity * price."""
+    if quantity is None or price <= 0:
+        return None, None
+    total_fiat = (quantity * price).quantize(Decimal("1"), ROUND_DOWN)
+    min_amt = Decimal(str(detail.get("minAmount") or "0"))
+    max_amt = Decimal(str(detail.get("maxAmount") or "0"))
+    if total_fiat < min_amt:
+        return None, (
+            f"SELL ad USDT value (₦{total_fiat}) is below your ad's minAmount (₦{min_amt}). "
+            f"Lower the ad minimum or add more USDT in Bybit Funding."
+        )
+    if max_amt > total_fiat:
+        return total_fiat, None
+    return None, None
 
 
 def target_sell_quantity(usdt_balance: Decimal, configured: Decimal) -> Decimal | None:
@@ -280,12 +354,22 @@ class AdManager:
             is_hidden = str(sell_detail.get("status", AD_STATUS_ONLINE)) == AD_STATUS_HIDDEN
             action = "ACTIVE" if (relist and is_hidden) else "MODIFY"
             new_price = p.sell_price if p.sell_price is not None else Decimal(str(sell_detail["price"]))
-            self.bybit.update_ad(update_body(sell_detail, new_price, None, action=action, quantity=qty_target))
+            clamped_max, max_err = _clamp_sell_max_amount(sell_detail, new_price, qty_target)
+            if max_err:
+                return f"⚠️ {max_err}"
+            body = update_body(sell_detail, new_price, clamped_max, action=action, quantity=qty_target)
+            try:
+                self.bybit.update_ad(body)
+            except BybitError as exc:
+                log.warning("Manual SELL ad update rejected (%s); sent=%s detail_keys=%s",
+                            exc, json.dumps(body, separators=(",", ":")), sorted(sell_detail.keys()))
+                return f"❗ Failed to edit SELL ad: {exc}"
             if relist and is_hidden:
                 self.db.set_flag(f"ads:offline:{sell_detail['id']}", "0")
             state_note = "relisted → online" if action == "ACTIVE" else ("kept hidden" if is_hidden else "online")
             qty_note = _num(qty_target) if qty_target is not None else "unchanged"
-            msg = f"✏️ SELL ad {sell_detail['id']} updated: price ₦{_num(new_price)}, USDT {qty_note} ({state_note})."
+            max_note = f", max ₦{_num(clamped_max)}" if clamped_max is not None else ""
+            msg = f"✏️ SELL ad {sell_detail['id']} updated: price ₦{_num(new_price)}, USDT {qty_note}{max_note} ({state_note})."
             self.db.log("ad_update", msg)
             return msg
         except (BybitError, requests.RequestException, KeyError) as exc:
@@ -364,6 +448,15 @@ class AdManager:
         new_max = max_amount if max_amount is not None and max_amount != current_max else None
         new_qty = (quantity if quantity is not None and abs(quantity - current_qty) >= CENT else None)
 
+        if side == SIDE_SELL and (new_qty is not None or new_price is not None) and new_max is None:
+            effective_price = new_price if new_price is not None else current_price
+            effective_qty = new_qty if new_qty is not None else current_qty
+            clamped_max, max_err = _clamp_sell_max_amount(detail, effective_price, effective_qty)
+            if max_err:
+                return [f"⚠️ {max_err}"]
+            if clamped_max is not None and clamped_max != current_max:
+                new_max = clamped_max
+
         # Relist automatically if the bot itself took it offline, or if AUTO_RELIST_HIDDEN=true.
         should_relist = bot_offline or (bybit_hidden and self.cfg.auto_relist_hidden)
         if not should_relist and new_price is None and new_max is None and new_qty is None:
@@ -382,7 +475,13 @@ class AdManager:
             lines.append(f"{name} USDT quantity {current_qty} → {_num(new_qty)}")
         if self.cfg.auto_ads:
             action = "ACTIVE" if should_relist else "MODIFY"
-            self.bybit.update_ad(update_body(detail, new_price, new_max, action, quantity=new_qty))
+            body = update_body(detail, new_price, new_max, action, quantity=new_qty)
+            try:
+                self.bybit.update_ad(body)
+            except BybitError:
+                log.warning("%s ad update rejected; sent=%s detail_keys=%s",
+                            name, json.dumps(body, separators=(",", ":")), sorted(detail.keys()))
+                raise
             if should_relist:
                 self.db.set_flag(offline_key, "0")
             self.db.log("ad_update", "; ".join(lines))

@@ -435,3 +435,53 @@ def test_edit_and_relist_commands_and_callbacks():
     assert "relisted" in bot.handle_callback("act:relist", 11).lower()
     assert len(tg.edits) == 2
 
+
+def test_bybit_client_caches_online_ads_and_retries_rate_limit():
+    from p2pbot.bybit_client import unwrap
+
+    with pytest.raises(BybitError, match="bad field"):
+        unwrap("/v5/p2p/item/update", {
+            "ret_code": 10001,
+            "ret_msg": "Request parameter error.",
+            "ret_ext_info": {"field": "bad field"},
+        })
+
+    class FakeResp:
+        def __init__(self, data, headers=None):
+            self._data = data
+            self.headers = headers or {}
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._data
+
+    class FakeSession:
+        def __init__(self, replies):
+            self.replies = list(replies)
+            self.calls = 0
+
+        def post(self, url, data=None, headers=None, timeout=15):
+            self.calls += 1
+            return FakeResp(self.replies.pop(0))
+
+    now = [100.0]
+    sleeps = []
+    sess = FakeSession([
+        {"ret_code": 10006, "ret_msg": "Too many visits."},
+        {"ret_code": 0, "ret_msg": "SUCCESS", "result": {"items": [{"id": "a1"}]}},
+    ])
+    client = BybitP2PClient(
+        "k", "s", "https://x", session=sess,
+        sleep_fn=lambda d: (sleeps.append(d), now.__setitem__(0, now[0] + d)),
+        clock_fn=lambda: now[0],
+    )
+    items1 = client.online_ads("USDT", "NGN", SIDE_SELL)
+    items2 = client.online_ads("USDT", "NGN", SIDE_SELL)
+    assert items1 == [{"id": "a1"}]
+    assert items2 == [{"id": "a1"}]
+    assert sess.calls == 2  # 1st hit 10006, retried once, 2nd online_ads used cache
+    assert sleeps == [2.0]
+
+
