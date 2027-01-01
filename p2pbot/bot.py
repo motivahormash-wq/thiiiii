@@ -23,6 +23,7 @@ from .bybit_client import (SIDE_BUY, SIDE_SELL, STATUS_APPEALING, STATUS_CANCELL
 from .config import Settings, load_settings
 from .db import Database
 from .matcher import Decision, match_sell_order
+from .new_restock import NewModeRestocker
 from .nomba_client import NombaClient, NombaError
 from .refill import Refiller
 from .telegram import Telegram
@@ -51,8 +52,14 @@ class Bot:
         # re-checks balances, ads and refill straight away instead of waiting.
         self._balances_changed = threading.Event()
         self.webhook_tolerance: float | None = webhook.TOLERANCE_SECONDS
+        self.new_restock = NewModeRestocker(
+            settings.new_mode, settings.ads.is_new, settings.ads.min_competitor_usdt,
+            bybit, db, telegram, settings.usdt_low_threshold,
+        )
         self.ads = AdManager(settings.ads, bybit, db, telegram,
-                             settings.naira_low_threshold, settings.usdt_low_threshold)
+                             settings.naira_low_threshold, settings.usdt_low_threshold,
+                             new_cfg=settings.new_mode,
+                             option4_enabled=self.new_restock.option4_enabled)
         self.autopilot = Autopilot(settings.auto, settings.monitor_only, bybit, nomba, db)
         self.refiller = Refiller(settings.refill, settings.monitor_only, nomba, db, telegram,
                                  settings.naira_low_threshold, settings.usdt_low_threshold, withdrawer)
@@ -150,7 +157,8 @@ class Bot:
         window = self.s.payment_window_minutes * 60
         created = order.created_ms / 1000
         result = match_sell_order(order.amount, order.buyer_real_name, created, window,
-                                  self.db.credits_since(created - 600))
+                                  self.db.credits_since(created - 600),
+                                  require_name_match=self.autopilot.kyc_enabled())
         if result.decision == Decision.PAID and result.credit:
             if not self.db.mark_credit_used(result.credit.txn_id, oid):
                 return  # another order claimed it a moment ago; re-check next poll
@@ -244,6 +252,10 @@ class Bot:
             self.db.log("after_trade", f"Nomba ₦{self.naira_balance} (free ₦{free}), Bybit {usdt}")
         self.ads.tick(self.naira_balance, self.usdt_balance, now=True)
         self.refiller.tick(self.naira_balance, self.usdt_balance, now=True)
+        if self.s.ads.is_new:
+            sell_hint = self.ads.last_plan.sell_price if self.ads.last_plan else None
+            self.new_restock.tick(self.naira_balance, self.usdt_balance,
+                                  fallback_sell_price=sell_hint, now=True)
 
     # --- telegram commands ---
 
@@ -260,9 +272,18 @@ class Bot:
             on = [n for n, v in (("release", a.auto_release), ("pay", a.auto_pay),
                                  ("refill", self.s.refill.auto_refill)) if v]
             mode = f"LIVE, automatic: {', '.join(on) or 'nothing'}"
-        level = "NEW (SELL ads only)" if self.s.ads.sell_only else "REGULAR (BUY and SELL ads)"
+        level = "NEW (SELL ads only)" if self.s.ads.is_new else "REGULAR (BUY and SELL ads)"
+        kyc = "ON" if self.autopilot.kyc_enabled() else "OFF"
+        extra = ""
+        if self.s.ads.is_new:
+            opt1 = "ON" if self.new_restock.option1_enabled() else "OFF"
+            opt4 = "ON" if self.new_restock.option4_enabled() else "OFF"
+            extra = (f"\nOption 1 (restock alerts): {opt1}"
+                     f"\nOption 4 (taker assist): {opt4}"
+                     f"\nNew sell min: ₦{self.s.new_mode.sell_min_price} | New min spread: ₦{self.s.new_mode.min_spread}")
         today = self.db.auto_total_today(("release", "pay"))
-        return (f"Mode: {mode}\nAdvertiser level: {level}\nNomba: {naira}\nBybit funding: {usdt}\n"
+        return (f"Mode: {mode}\nAdvertiser level: {level}\nKYC name check: {kyc}{extra}\n"
+                f"Nomba: {naira}\nBybit funding: {usdt}\n"
                 f"Handled automatically today: ₦{today} of ₦{a.daily_limit}\n"
                 f"Naira owed on open BUY orders: ₦{self.db.naira_owed()}\n"
                 f"Orders seen by status: {counts or 'none yet'}")
@@ -309,6 +330,45 @@ class Bot:
         self.db.log("ads_resumed", "resumed from Telegram")
         return "▶️ Ad management resumed."
 
+    def toggle_option1(self, args: str = "") -> str:
+        val = args.strip().lower()
+        if not val:
+            state = "ON" if self.new_restock.option1_enabled() else "OFF"
+            return f"Option 1 (restock alerts) is {state}. Use /option1 on or /option1 off."
+        if val not in ("on", "off"):
+            return "Usage: /option1 on  or  /option1 off"
+        self.new_restock.set_option1(val == "on")
+        return f"Option 1 (restock alerts) turned {'ON' if val == 'on' else 'OFF'}."
+
+    def toggle_option4(self, args: str = "") -> str:
+        val = args.strip().lower()
+        if not val:
+            state = "ON" if self.new_restock.option4_enabled() else "OFF"
+            return f"Option 4 (taker assist) is {state}. Use /option4 on or /option4 off."
+        if val not in ("on", "off"):
+            return "Usage: /option4 on  or  /option4 off"
+        self.new_restock.set_option4(val == "on")
+        return f"Option 4 (taker assist) turned {'ON' if val == 'on' else 'OFF'}."
+
+    def toggle_kyc(self, args: str = "") -> str:
+        val = args.strip().lower()
+        if not val:
+            state = "ON" if self.autopilot.kyc_enabled() else "OFF"
+            return f"KYC name check is {state}. Use /kyc on or /kyc off."
+        if val not in ("on", "off"):
+            return "Usage: /kyc on  or  /kyc off"
+        on = val == "on"
+        self.autopilot.set_kyc(on)
+        if on:
+            return "🛡 KYC name check turned ON: bank account/sender name must match Bybit KYC name."
+        return "⚠️ KYC name check turned OFF: name mismatches will warn instead of blocking (higher third-party fraud risk)."
+
+    def find_buys_now(self, _args: str = "") -> str:
+        sell_hint = self.ads.last_plan.sell_price if self.ads.last_plan else None
+        return (self.new_restock.tick(self.naira_balance, self.usdt_balance,
+                                      fallback_sell_price=sell_hint, force=True)
+                or "No restock report right now.")
+
     def run_forever(self) -> None:
         self.tg.send(f"🤖 Bot started. {self.status_text()}")
         commands = {
@@ -322,12 +382,20 @@ class Bot:
             "/release": self.approve_release,
             "/pay": self.approve_pay,
             "/refill": self.refill_now,
+            "/option1": self.toggle_option1,
+            "/option4": self.toggle_option4,
+            "/kyc": self.toggle_kyc,
+            "/findbuys": self.find_buys_now,
             "/help": lambda _args="": (
-                "/status: balances, mode, today's totals\n"
+                "/status: balances, mode, advertiser level, toggles\n"
                 "/stop, /go: halt or resume ALL automatic releases, payments and refills\n"
                 "/release ID: release a SELL order the bot held back\n"
                 "/pay ID: pay a BUY order the bot held back\n"
-                "/refill: try a naira refill now\n"
+                "/refill: try a naira refill now (REGULAR mode)\n"
+                "/option1 on|off: smart restock alerts (NEW mode)\n"
+                "/option4 on|off: taker restock assist & spread guard (NEW mode)\n"
+                "/findbuys: scan other merchants' SELL ads now (NEW mode)\n"
+                "/kyc on|off: toggle strict KYC name matching\n"
                 "/prices: ad pricing plan; /pause, /resume: ad changes"),
         }
         while True:
@@ -338,6 +406,10 @@ class Bot:
                     self.after_trade()
                 self.ads.tick(self.naira_balance, self.usdt_balance)
                 self.refiller.tick(self.naira_balance, self.usdt_balance)
+                if self.s.ads.is_new:
+                    sell_hint = self.ads.last_plan.sell_price if self.ads.last_plan else None
+                    self.new_restock.tick(self.naira_balance, self.usdt_balance,
+                                          fallback_sell_price=sell_hint)
                 self.tg.handle_commands(commands)
             except Exception as exc:  # keep running; tell the owner
                 log.exception("Loop error")

@@ -223,11 +223,44 @@ def test_same_error_is_reported_once_not_every_loop():
     assert sum("Nomba is down" in m for m in bot.tg.sent) == 1
 
 
-def test_status_confirms_advertiser_level():
-    from p2pbot.config import AdSettings
+def test_status_confirms_advertiser_level_and_toggles():
+    from p2pbot.config import AdSettings, NewModeSettings
     regular = Bot(settings(), bybit=None, nomba=FakeNomba(), db=Database(":memory:"), telegram=FakeTelegram())
-    assert "Advertiser level: REGULAR (BUY and SELL ads)" in regular.status_text()
+    st = regular.status_text()
+    assert "Advertiser level: REGULAR (BUY and SELL ads)" in st
+    assert "KYC name check: ON" in st
 
-    sell_only = Bot(settings(ads=AdSettings(sell_only=True)), bybit=None, nomba=FakeNomba(),
-                    db=Database(":memory:"), telegram=FakeTelegram())
-    assert "Advertiser level: NEW (SELL ads only)" in sell_only.status_text()
+    new_bot = Bot(
+        settings(ads=AdSettings(advertiser_level="new"),
+                 new_mode=NewModeSettings(sell_min_price=Decimal("1620"), min_spread=Decimal("20"))),
+        bybit=None, nomba=FakeNomba(), db=Database(":memory:"), telegram=FakeTelegram(),
+    )
+    st_new = new_bot.status_text()
+    assert "Advertiser level: NEW (SELL ads only)" in st_new
+    assert "Option 1 (restock alerts): ON" in st_new
+    assert "Option 4 (taker assist): ON" in st_new
+    assert "New sell min: ₦1620 | New min spread: ₦20" in st_new
+
+    assert "OFF" in new_bot.toggle_option1("off")
+    assert new_bot.new_restock.option1_enabled() is False
+    assert "OFF" in new_bot.toggle_option4("off")
+    assert new_bot.new_restock.option4_enabled() is False
+    assert "OFF" in new_bot.toggle_kyc("off")
+    assert new_bot.autopilot.kyc_enabled() is False
+    assert "ON" in new_bot.toggle_kyc("on")
+    assert new_bot.autopilot.kyc_enabled() is True
+
+
+def test_kyc_toggle_allows_stranger_sell_match_when_off():
+    bot = make_bot()
+    deliver(bot, FIXTURE)
+    # Default ON: blocks third-party payment for review.
+    bot.process_order(sell_order(STATUS_WAITING_SELLER_RELEASE, buyer="Mary Jane"))
+    assert any("third-party" in m for m in bot.tg.sent)
+
+    # Turned OFF: allows match with explicit warning note.
+    bot2 = make_bot()
+    bot2.toggle_kyc("off")
+    deliver(bot2, FIXTURE)
+    bot2.process_order(sell_order(STATUS_WAITING_SELLER_RELEASE, buyer="Mary Jane"))
+    assert any("KYC name check OFF" in m for m in bot2.tg.sent)

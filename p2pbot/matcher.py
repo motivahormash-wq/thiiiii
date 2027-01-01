@@ -67,7 +67,8 @@ def compare_names(a: str, b: str) -> NameMatch:
 
 
 def match_sell_order(order_amount: Decimal, buyer_name: str, order_created_at: float,
-                     window_seconds: int, credits: list[Credit]) -> MatchResult:
+                     window_seconds: int, credits: list[Credit],
+                     require_name_match: bool = True) -> MatchResult:
     """Find the credit that pays this order.
 
     Only unused credits of the exact amount, received after the order was
@@ -90,6 +91,13 @@ def match_sell_order(order_amount: Decimal, buyer_name: str, order_created_at: f
 
     first = candidates[0]
     level = compare_names(first.sender_name, buyer_name)
+    if not require_name_match:
+        return MatchResult(
+            Decision.PAID,
+            first,
+            f"₦{first.amount} from {first.sender_name!r} (KYC name check OFF; buyer is {buyer_name!r}, "
+            f"match: {level.value})",
+        )
     return MatchResult(
         Decision.REVIEW,
         first,

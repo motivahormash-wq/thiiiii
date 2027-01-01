@@ -132,6 +132,23 @@ class Database:
         rows = self._exec("SELECT status, COUNT(*) AS n FROM orders GROUP BY status")
         return {r["status"]: r["n"] for r in rows}
 
+    def recent_avg_sell_price(self, limit: int = 10) -> Decimal | None:
+        """Weighted average price (naira/USDT) across recent completed SELL orders."""
+        rows = self._exec(
+            "SELECT amount, quantity FROM orders WHERE side = 1 AND status = 50 ORDER BY updated_at DESC LIMIT ?",
+            (limit,),
+        )
+        total_naira = Decimal("0")
+        total_usdt = Decimal("0")
+        for r in rows:
+            qty = Decimal(r["quantity"])
+            if qty > 0:
+                total_naira += Decimal(r["amount"])
+                total_usdt += qty
+        if total_usdt <= 0:
+            return None
+        return (total_naira / total_usdt).quantize(Decimal("0.01"))
+
     # --- bank credits ---
 
     def add_credit(self, txn_id: str, amount: Decimal, sender_name: str, sender_bank: str,

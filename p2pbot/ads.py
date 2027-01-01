@@ -18,7 +18,7 @@ from typing import Any
 import requests
 
 from .bybit_client import SIDE_BUY, SIDE_SELL, BybitError, BybitP2PClient
-from .config import AdSettings
+from .config import AdSettings, NewModeSettings
 
 log = logging.getLogger(__name__)
 
@@ -61,7 +61,9 @@ def target_price(competitors: list[Decimal], side: int, rank: int, step: Decimal
 
 def plan(cfg: AdSettings, sell_competitors: list[Decimal], buy_competitors: list[Decimal],
          naira_balance: Decimal, naira_reserved: Decimal, usdt_balance: Decimal,
-         naira_low: Decimal, usdt_low: Decimal, buy_min_amount: Decimal) -> Plan:
+         naira_low: Decimal, usdt_low: Decimal, buy_min_amount: Decimal,
+         new_cfg: NewModeSettings | None = None,
+         use_option4_spread: bool | None = None) -> Plan:
     notes: list[str] = []
     naira_short = naira_balance - naira_reserved < naira_low
     usdt_short = usdt_balance < usdt_low
@@ -69,18 +71,35 @@ def plan(cfg: AdSettings, sell_competitors: list[Decimal], buy_competitors: list
     # Whichever side refills what's running low goes to the top of the page.
     sell_rank = 1 if naira_short else cfg.target_rank
     sell = target_price(sell_competitors, SIDE_SELL, sell_rank, cfg.price_step)
-    if sell is not None:
-        sell = max(sell, cfg.sell_min_price)
 
-    if cfg.sell_only:
+    if cfg.is_new:
+        nc = new_cfg or NewModeSettings(sell_min_price=cfg.sell_min_price, min_spread=cfg.min_spread)
+        spread_on = nc.taker_assist if use_option4_spread is None else use_option4_spread
+        effective_min = nc.sell_min_price
+        spread_floor: Decimal | None = None
+        if spread_on and sell_competitors:
+            # Other merchants' SELL ads are the buy-back source for Option 4.
+            spread_floor = sell_competitors[0] + nc.min_spread
+            if spread_floor > effective_min:
+                effective_min = spread_floor
         if sell is not None:
+            if sell < effective_min:
+                if spread_floor is not None and effective_min == spread_floor and spread_floor > nc.sell_min_price:
+                    notes.append(
+                        f"Option 4 spread guard: holding SELL at ₦{effective_min.quantize(CENT, ROUND_DOWN)} "
+                        f"(cheapest merchant SELL is ₦{sell_competitors[0]} + ₦{nc.min_spread} spread)."
+                    )
+                sell = effective_min
             sell = sell.quantize(CENT, ROUND_DOWN)
         if naira_short:
             notes.append("Naira low: SELL ad pushed to #1 to bring naira in.")
         if usdt_short:
-            notes.append("USDT low: top up USDT on Bybit (no BUY ad in SELL_ONLY mode).")
+            notes.append("USDT low: check Option 1/4 alerts to buy USDT back (no BUY ad in NEW mode).")
         return Plan(sell_price=sell, buy_price=None, buy_max_amount=None, buy_online=False,
                     sell_online=True, notes=notes)
+
+    if sell is not None:
+        sell = max(sell, cfg.sell_min_price)
 
     buy_rank = 1 if usdt_short else cfg.target_rank
     buy = target_price(buy_competitors, SIDE_BUY, buy_rank, cfg.price_step)
@@ -143,8 +162,12 @@ def update_body(detail: dict[str, Any], price: Decimal | None, max_amount: Decim
 
 class AdManager:
     def __init__(self, cfg: AdSettings, bybit: BybitP2PClient, db, telegram,
-                 naira_low: Decimal, usdt_low: Decimal):
+                 naira_low: Decimal, usdt_low: Decimal,
+                 new_cfg: NewModeSettings | None = None,
+                 option4_enabled=None):
         self.cfg = cfg
+        self.new_cfg = new_cfg or NewModeSettings(sell_min_price=cfg.sell_min_price, min_spread=cfg.min_spread)
+        self._option4_enabled = option4_enabled
         self.bybit = bybit
         self.db = db
         self.tg = telegram
@@ -155,10 +178,15 @@ class AdManager:
         self._last_run = 0.0
         self._user_id: str | None = None
 
+    def _use_option4_spread(self) -> bool:
+        if self._option4_enabled is not None:
+            return bool(self._option4_enabled())
+        return self.new_cfg.taker_assist
+
     def enabled(self) -> tuple[bool, str]:
-        if self.cfg.sell_only:
-            if self.cfg.sell_min_price <= 0:
-                return False, "Set SELL_MIN_PRICE in .env to turn on ad pricing (SELL_ONLY mode)."
+        if self.cfg.is_new:
+            if self.new_cfg.sell_min_price <= 0:
+                return False, "Set NEW_SELL_MIN_PRICE in .env to turn on ad pricing (NEW mode)."
         else:
             if self.cfg.sell_min_price <= 0 or self.cfg.buy_max_price <= 0:
                 return False, "Set SELL_MIN_PRICE and BUY_MAX_PRICE in .env to turn on ad pricing."
@@ -201,7 +229,7 @@ class AdManager:
         mine = self._my_ads()
         sell_items = self.bybit.online_ads(self.cfg.token, self.cfg.currency, SIDE_SELL)
         sell_detail = self.bybit.ad_detail(str(mine[SIDE_SELL]["id"])) if SIDE_SELL in mine else None
-        if self.cfg.sell_only:
+        if self.cfg.is_new:
             buy_items = []
             buy_detail = None
         else:
@@ -214,12 +242,14 @@ class AdManager:
             competitor_prices(buy_items, self._user_id, self.cfg.min_competitor_usdt, SIDE_BUY),
             naira_balance, self.db.naira_owed(), usdt_balance, self.naira_low, self.usdt_low,
             Decimal(str(buy_detail["minAmount"])) if buy_detail else Decimal("0"),
+            new_cfg=self.new_cfg,
+            use_option4_spread=self._use_option4_spread() if self.cfg.is_new else None,
         )
         self.last_plan = p
         changes = []
         if sell_detail:
             changes += self._apply(SIDE_SELL, sell_detail, p.sell_price, None, p.sell_online)
-        elif self.cfg.sell_only:
+        elif self.cfg.is_new:
             changes.append(f"No SELL ad found on your Bybit account for {self.cfg.token}/{self.cfg.currency}.")
         if buy_detail:
             changes += self._apply(SIDE_BUY, buy_detail, p.buy_price, p.buy_max_amount, p.buy_online)
@@ -282,9 +312,11 @@ class AdManager:
         if p is None:
             return "No pricing plan yet; wait a minute."
         mode = "applying automatically" if self.cfg.auto_ads else "suggesting only (AUTO_ADS off)"
-        if self.cfg.sell_only:
-            return (f"Ads (NEW advertiser / SELL_ONLY): {mode}\n"
+        if self.cfg.is_new:
+            spread_state = "ON" if self._use_option4_spread() else "OFF"
+            return (f"Ads (NEW advertiser): {mode}\n"
                     f"SELL target ₦{p.sell_price} ({'online' if p.sell_online else 'paused'})\n"
-                    f"BUY ad: disabled (SELL_ONLY is on)\n" + "\n".join(p.notes))
+                    f"SELL min: ₦{self.new_cfg.sell_min_price} | Option 4 spread: ₦{self.new_cfg.min_spread} ({spread_state})\n"
+                    f"BUY ad: disabled (NEW advertiser level)\n" + "\n".join(p.notes))
         return (f"Ads (REGULAR advertiser): {mode}\nSELL target ₦{p.sell_price}\nBUY target ₦{p.buy_price} "
                 f"({'online' if p.buy_online else 'paused'}, max ₦{p.buy_max_amount})\n" + "\n".join(p.notes))

@@ -214,42 +214,57 @@ class TrackingFakeBybit(FakeBybit):
         return super().ad_detail(item_id)
 
 
-def test_sell_only_plan_ignores_buy_side_and_spread():
-    cfg = AdSettings(sell_only=True, sell_min_price=D("1598"), buy_max_price=D("0"),
-                     min_spread=D("20"), price_step=D("1"), target_rank=2)
-    p = run_plan(cfg, sells=("1600", "1602", "1605"), buys=("1599",))
-    assert p.sell_price == D("1601")
+def test_new_mode_plan_ignores_buy_side_and_applies_option4_spread_guard():
+    from p2pbot.config import NewModeSettings
+    cfg = AdSettings(advertiser_level="new", price_step=D("1"), target_rank=2)
+    nc = NewModeSettings(sell_min_price=D("1598"), min_spread=D("20"), taker_assist=True)
+    # Cheapest other merchant SELL ad is 1600, so Option 4 spread floor = 1600 + 20 = 1620.
+    p = plan(cfg, [D("1600"), D("1602"), D("1605")], [D("1599")],
+             D("2000000"), D("0"), D("1000"), D("500000"), D("300"), D("50000"),
+             new_cfg=nc, use_option4_spread=True)
+    assert p.sell_price == D("1620")
     assert p.sell_online is True
     assert p.buy_price is None
     assert p.buy_max_amount is None
     assert p.buy_online is False
-    assert p.notes == []
+    assert any("Option 4 spread guard" in n for n in p.notes)
 
-    # Low naira still pushes SELL to #1 without mentioning a BUY ad.
-    low_naira = run_plan(cfg, naira="400000")
+    # With Option 4 spread guard off, competitive rank 2 target (1601) is used.
+    p_no_guard = plan(cfg, [D("1600"), D("1602"), D("1605")], [],
+                      D("2000000"), D("0"), D("1000"), D("500000"), D("300"), D("50000"),
+                      new_cfg=nc, use_option4_spread=False)
+    assert p_no_guard.sell_price == D("1601")
+
+    # Low naira pushes SELL to #1 (still floored by NEW_SELL_MIN_PRICE) without mentioning a BUY ad.
+    low_naira = plan(cfg, [D("1600"), D("1602"), D("1605")], [],
+                     D("400000"), D("0"), D("1000"), D("500000"), D("300"), D("50000"),
+                     new_cfg=nc, use_option4_spread=False)
     assert low_naira.sell_price == D("1599")
     assert any("SELL ad pushed to #1" in n for n in low_naira.notes)
     assert all("BUY ad paused" not in n for n in low_naira.notes)
 
-    # Low USDT does not try to push a BUY ad.
-    low_usdt = run_plan(cfg, usdt="100")
-    assert any("top up USDT" in n for n in low_usdt.notes)
+    # Low USDT points to Option 1/4 instead of pushing a BUY ad.
+    low_usdt = plan(cfg, [D("1600"), D("1602")], [],
+                    D("2000000"), D("0"), D("100"), D("500000"), D("300"), D("50000"),
+                    new_cfg=nc, use_option4_spread=False)
+    assert any("Option 1/4" in n for n in low_usdt.notes)
     assert all("BUY ad pushed" not in n for n in low_usdt.notes)
 
 
-def test_sell_only_enabled_requires_only_sell_min_price():
-    cfg = AdSettings(sell_only=True, sell_min_price=D("0"), buy_max_price=D("0"), reprice_seconds=0)
+def test_new_mode_enabled_requires_only_new_sell_min_price():
+    from p2pbot.config import NewModeSettings
+    cfg = AdSettings(advertiser_level="new", reprice_seconds=0)
+    nc_missing = NewModeSettings(sell_min_price=D("0"))
     m = AdManager(cfg, TrackingFakeBybit(include_buy=False), Database(":memory:"), FakeTelegram(),
-                  D("500000"), D("300"))
+                  D("500000"), D("300"), new_cfg=nc_missing)
     m.tick(D("2000000"), D("1000"))
     assert m.bybit.updates == []
-    assert "SELL_MIN_PRICE" in m.tg.sent[-1]
-    assert "BUY_MAX_PRICE" not in m.tg.sent[-1]
+    assert "NEW_SELL_MIN_PRICE" in m.tg.sent[-1]
 
-    cfg_ok = AdSettings(sell_only=True, sell_min_price=D("1598"), buy_max_price=D("0"),
-                        auto_ads=True, reprice_seconds=0)
+    cfg_ok = AdSettings(advertiser_level="new", auto_ads=True, reprice_seconds=0)
+    nc_ok = NewModeSettings(sell_min_price=D("1598"), min_spread=D("15"), taker_assist=False)
     m_ok = AdManager(cfg_ok, TrackingFakeBybit(include_buy=True), Database(":memory:"), FakeTelegram(),
-                     D("500000"), D("300"))
+                     D("500000"), D("300"), new_cfg=nc_ok, option4_enabled=lambda: False)
     assert m_ok.enabled() == (True, "")
     m_ok.tick(D("400000"), D("1000"))
     assert m_ok.bybit.online_sides == [SIDE_SELL]
@@ -257,13 +272,15 @@ def test_sell_only_enabled_requires_only_sell_min_price():
     assert m_ok.bybit.offline == []
     assert [u["id"] for u in m_ok.bybit.updates] == ["s1"]
     assert m_ok.bybit.updates[0]["price"] == "1599"
-    assert "SELL_ONLY" in m_ok.describe()
+    assert "NEW advertiser" in m_ok.describe()
 
 
-def test_sell_only_reports_missing_sell_ad():
-    cfg = AdSettings(sell_only=True, sell_min_price=D("1598"), auto_ads=True, reprice_seconds=0)
+def test_new_mode_reports_missing_sell_ad():
+    from p2pbot.config import NewModeSettings
+    cfg = AdSettings(advertiser_level="new", auto_ads=True, reprice_seconds=0)
+    nc = NewModeSettings(sell_min_price=D("1598"), taker_assist=False)
     bybit = TrackingFakeBybit(include_buy=False)
     del bybit.ads["s1"]
-    m = AdManager(cfg, bybit, Database(":memory:"), FakeTelegram(), D("500000"), D("300"))
+    m = AdManager(cfg, bybit, Database(":memory:"), FakeTelegram(), D("500000"), D("300"), new_cfg=nc)
     m.tick(D("2000000"), D("1000"))
     assert any("No SELL ad found" in t for t in m.tg.sent)

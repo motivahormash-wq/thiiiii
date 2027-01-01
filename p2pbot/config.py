@@ -20,16 +20,28 @@ def _bool(name: str, default: bool) -> bool:
 
 
 @dataclass(frozen=True)
+class NewModeSettings:
+    """Settings used only when ADVERTISER_LEVEL=new (SELL ads only, no BUY ads)."""
+
+    sell_min_price: Decimal = Decimal("0")       # never sell USDT cheaper than this in NEW mode
+    min_spread: Decimal = Decimal("15")          # profit/USDT wanted vs other merchants' SELL ads (Option 4)
+    restock_alerts: bool = True                  # Option 1: smart restock alerts + break-even price
+    taker_assist: bool = True                    # Option 4: scan other merchants' SELL ads to buy back USDT
+    check_seconds: int = 60                      # how often to run Option 1 / Option 4 checks
+    token: str = "USDT"
+    currency: str = "NGN"
+
+
+@dataclass(frozen=True)
 class AdSettings:
     """Ad repricing and inventory. Prices are naira per USDT."""
 
+    # "regular" (BUY and SELL ads) or "new" (SELL ads only, uses NewModeSettings).
+    advertiser_level: str = "regular"
     # Off: the bot only suggests ad changes on Telegram. On: it edits your ads.
     # Editing ads never moves money, so this is separate from MONITOR_ONLY.
     auto_ads: bool = False
-    # True for New Bybit P2P advertisers who can only post SELL ads (no BUY ads).
-    # When True, the bot ignores BUY ads and only requires SELL_MIN_PRICE.
-    sell_only: bool = False
-    # Hard limits. Repricing stays off until both are set.
+    # Hard limits for REGULAR mode. Repricing stays off until both are set.
     sell_min_price: Decimal = Decimal("0")   # never sell USDT cheaper than this
     buy_max_price: Decimal = Decimal("0")    # never buy USDT dearer than this
     min_spread: Decimal = Decimal("15")      # sell price stays at least this far above buy price
@@ -42,6 +54,10 @@ class AdSettings:
     token: str = "USDT"
     currency: str = "NGN"
 
+    @property
+    def is_new(self) -> bool:
+        return self.advertiser_level.lower() == "new"
+
 
 @dataclass(frozen=True)
 class AutoSettings:
@@ -49,6 +65,7 @@ class AutoSettings:
 
     auto_release: bool = False              # release USDT when the buyer's payment is confirmed
     auto_pay: bool = False                  # pay sellers from Nomba and mark the order paid
+    kyc_name_check: bool = True             # require bank account/sender name to match Bybit KYC name
     max_order: Decimal = Decimal("500000")  # bigger orders wait for /release or /pay from you
     new_counterparty_max: Decimal = Decimal("100000")  # cap for people you've never traded with
     daily_limit: Decimal = Decimal("5000000")          # total naira the bot may handle alone per day
@@ -110,12 +127,30 @@ class Settings:
     ads: AdSettings = AdSettings()
     auto: AutoSettings = AutoSettings()
     refill: RefillSettings = RefillSettings()
+    new_mode: NewModeSettings = NewModeSettings()
+
+
+def _load_advertiser_level() -> str:
+    raw = _get("ADVERTISER_LEVEL", "regular").strip().lower()
+    if raw not in ("regular", "new"):
+        raise RuntimeError(f"ADVERTISER_LEVEL must be 'regular' or 'new' (got {raw!r})")
+    return raw
+
+
+def load_new_mode_settings() -> NewModeSettings:
+    return NewModeSettings(
+        sell_min_price=Decimal(_get("NEW_SELL_MIN_PRICE", "0")),
+        min_spread=Decimal(_get("NEW_MIN_SPREAD", "15")),
+        restock_alerts=_bool("NEW_RESTOCK_ALERTS", True),
+        taker_assist=_bool("NEW_TAKER_ASSIST", True),
+        check_seconds=int(_get("NEW_RESTOCK_CHECK_SECONDS", "60")),
+    )
 
 
 def load_ad_settings() -> AdSettings:
     return AdSettings(
+        advertiser_level=_load_advertiser_level(),
         auto_ads=_bool("AUTO_ADS", False),
-        sell_only=_bool("SELL_ONLY", False),
         sell_min_price=Decimal(_get("SELL_MIN_PRICE", "0")),
         buy_max_price=Decimal(_get("BUY_MAX_PRICE", "0")),
         min_spread=Decimal(_get("MIN_SPREAD", "15")),
@@ -132,6 +167,7 @@ def load_auto_settings() -> AutoSettings:
     return AutoSettings(
         auto_release=_bool("AUTO_RELEASE", False),
         auto_pay=_bool("AUTO_PAY", False),
+        kyc_name_check=_bool("KYC_NAME_CHECK", True),
         max_order=Decimal(_get("AUTO_MAX_ORDER", "500000")),
         new_counterparty_max=Decimal(_get("AUTO_NEW_COUNTERPARTY_MAX", "100000")),
         daily_limit=Decimal(_get("AUTO_DAILY_LIMIT", "5000000")),
@@ -180,4 +216,5 @@ def load_settings() -> Settings:
         ads=load_ad_settings(),
         auto=load_auto_settings(),
         refill=load_refill_settings(),
+        new_mode=load_new_mode_settings(),
     )

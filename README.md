@@ -83,11 +83,15 @@ Only your own chat is answered.
 
 | Command | Does |
 |---|---|
-| `/status` | Mode, balances, today's automatic total, naira owed |
+| `/status` | Mode, advertiser level, KYC check, balances, toggles |
 | `/stop` / `/go` | Halt or resume ALL automatic releases, payments and refills |
 | `/release ID` | Release a SELL order the bot held back |
 | `/pay ID` | Pay a BUY order the bot held back |
-| `/refill` | Try a naira refill now |
+| `/refill` | Try a naira refill now (REGULAR mode) |
+| `/option1 on\|off` | Toggle smart restock alerts (NEW mode) |
+| `/option4 on\|off` | Toggle taker restock assist & spread guard (NEW mode) |
+| `/findbuys` | Scan other merchants' SELL ads now for profitable buy-backs |
+| `/kyc on\|off` | Toggle strict KYC name checking on payments and releases |
 | `/prices`, `/pause`, `/resume` | Ad pricing plan; stop or restart ad changes |
 
 ## Ad pricing and inventory
@@ -97,9 +101,9 @@ for your own BUY and SELL ads:
 
 - **Competitive:** beats the merchant at your `TARGET_RANK` by `PRICE_STEP`
   (e.g. rank 2, ₦1). Tiny "bait" ads are ignored.
-- **Never past your limits:** never sells below `SELL_MIN_PRICE`, never buys
-  above `BUY_MAX_PRICE`, and always keeps at least `MIN_SPREAD` between your
-  sell and buy price so each round trip makes money.
+- **Never past your limits:** in `REGULAR` mode, never sells below
+  `SELL_MIN_PRICE`, never buys above `BUY_MAX_PRICE`, and always keeps at least
+  `MIN_SPREAD` between your sell and buy price so each round trip makes money.
 - **Only offers naira you have:** the BUY ad's maximum order is set to your
   Nomba balance minus naira you still owe on open BUY orders, minus
   `NAIRA_BUFFER`.
@@ -111,10 +115,15 @@ With `AUTO_ADS=false` (the default) it only **suggests** changes on Telegram
 (at most every 10 minutes). Set `AUTO_ADS=true` to let it edit your ads.
 Editing ads never moves money. `/pause` stops all ad changes at once.
 
-If your Bybit P2P advertiser level is **New** (SELL ads only), set
-`SELL_ONLY=true` in `.env`. In that mode the bot skips BUY ads, only needs
-`SELL_MIN_PRICE`, and confirms `NEW (SELL ads only)` in `/status` and `/prices`.
-Switch back to `SELL_ONLY=false` once you upgrade to Regular.
+### NEW advertiser mode (`ADVERTISER_LEVEL=new`)
+
+If your Bybit P2P account is **New** (SELL ads only), set
+`ADVERTISER_LEVEL=new` in `.env` and fill in `NEW_SELL_MIN_PRICE` and
+`NEW_MIN_SPREAD`. In this mode:
+- BUY ads are skipped and the bot confirms `NEW (SELL ads only)` in `/status` and `/prices`.
+- **Option 1 (`NEW_RESTOCK_ALERTS` / `/option1 on|off`):** alerts you when Bybit USDT drops low with your average SELL price and max buy-back price.
+- **Option 4 (`NEW_TAKER_ASSIST` / `/option4 on|off`):** checks other merchants' SELL ads immediately after every finished trade (and on a timer) so you can buy USDT back at least `NEW_MIN_SPREAD` below your SELL price. When `AUTO_ADS=true` and Option 4 is on, your SELL ad is also kept at least `NEW_MIN_SPREAD` above the cheapest other merchant SELL ad.
+- Switch back to `ADVERTISER_LEVEL=regular` once upgraded to Regular.
 
 Your ads must use a **fixed price** for repricing; the bot leaves floating-price
 ads alone and tells you.

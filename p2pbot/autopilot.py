@@ -88,6 +88,16 @@ class Autopilot:
     def approved(self, kind: str, order_id: str) -> bool:
         return self.db.get_flag(f"approve:{kind}:{order_id}") == "1"
 
+    def kyc_enabled(self) -> bool:
+        flag = self.db.get_flag("toggle:kyc_name_check")
+        if flag is not None:
+            return flag == "1"
+        return self.cfg.kyc_name_check
+
+    def set_kyc(self, on: bool) -> None:
+        self.db.set_flag("toggle:kyc_name_check", "1" if on else "0")
+        self.db.log("kyc_name_check", "on" if on else "off")
+
     def allowed(self, kind: str, order: P2POrder) -> tuple[bool, str]:
         if self.monitor_only:
             return False, "MONITOR_ONLY is on"
@@ -169,7 +179,10 @@ class Autopilot:
         if payee is None:
             return "buy_manual", "\n".join([head, *notes, "Pay by hand and mark paid in Bybit."])
         if payee.match not in GOOD_NAMES and not approved:
-            ok, reason = False, "seller's bank account name doesn't match their KYC name"
+            if self.kyc_enabled():
+                ok, reason = False, "seller's bank account name doesn't match their KYC name"
+            else:
+                notes.append("⚠️ KYC name check is OFF: proceeding despite name mismatch.")
         if ok:
             try:
                 available = self.nomba.balance()
