@@ -225,3 +225,6 @@ class Database:
     def set_flag(self, key: str, value: str) -> None:
         self._exec("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                    (key, value))
+
+    def delete_flag(self, key: str) -> None:
+        self._exec("DELETE FROM kv WHERE key = ?", (key,))

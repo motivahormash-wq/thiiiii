@@ -126,6 +126,7 @@ class Settings:
     # this is True.
     monitor_only: bool
 
+    bybit_proxy: str = ""
     ads: AdSettings = AdSettings()
     auto: AutoSettings = AutoSettings()
     refill: RefillSettings = RefillSettings()
@@ -217,6 +218,7 @@ def load_settings() -> Settings:
         naira_low_threshold=Decimal(_get("NAIRA_LOW_THRESHOLD", "500000")),
         usdt_low_threshold=Decimal(_get("USDT_LOW_THRESHOLD", "300")),
         monitor_only=_bool("MONITOR_ONLY", True),
+        bybit_proxy=_get("BYBIT_PROXY", "").strip(),
         ads=load_ad_settings(),
         auto=load_auto_settings(),
         refill=load_refill_settings(),

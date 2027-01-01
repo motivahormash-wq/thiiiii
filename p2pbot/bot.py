@@ -19,7 +19,7 @@ from .ads import AdManager
 from .autopilot import Autopilot, find_bank_code
 from .bybit_client import (SIDE_BUY, SIDE_SELL, STATUS_APPEALING, STATUS_CANCELLED, STATUS_FINISHED,
                            STATUS_WAITING_BUYER_PAY, STATUS_WAITING_SELLER_RELEASE, BybitError,
-                           BybitP2PClient, P2POrder)
+                           BybitP2PClient, P2POrder, mask_proxy, validate_proxy_url)
 from .config import Settings, load_settings
 from .db import Database
 from .matcher import Decision, match_sell_order
@@ -61,8 +61,26 @@ class Bot:
                              new_cfg=settings.new_mode,
                              option4_enabled=self.new_restock.option4_enabled)
         self.autopilot = Autopilot(settings.auto, settings.monitor_only, bybit, nomba, db)
+        self.withdrawer = withdrawer
         self.refiller = Refiller(settings.refill, settings.monitor_only, nomba, db, telegram,
                                  settings.naira_low_threshold, settings.usdt_low_threshold, withdrawer)
+        proxy_url, _ = self.active_proxy()
+        if proxy_url:
+            self._apply_proxy(proxy_url)
+
+    def active_proxy(self) -> tuple[str, str]:
+        """Return (proxy_url, source) where source is 'Telegram', '.env', or 'none'."""
+        saved = self.db.get_flag("bybit:proxy")
+        if saved is not None:
+            return saved, "Telegram"
+        if self.s.bybit_proxy:
+            return self.s.bybit_proxy, ".env"
+        return "", "none"
+
+    def _apply_proxy(self, url: str) -> None:
+        for client in (self.bybit, self.withdrawer):
+            if client is not None and hasattr(client, "set_proxy"):
+                client.set_proxy(url)
 
     # --- alerts ---
 
@@ -282,7 +300,9 @@ class Bot:
                      f"\nOption 4 (taker assist): {opt4}"
                      f"\nNew sell min: ₦{self.s.new_mode.sell_min_price} | New min spread: ₦{self.s.new_mode.min_spread}")
         today = self.db.auto_total_today(("release", "pay"))
+        proxy_url, _ = self.active_proxy()
         return (f"Mode: {mode}\nAdvertiser level: {level}\nKYC name check: {kyc}{extra}\n"
+                f"Bybit proxy: {mask_proxy(proxy_url)}\n"
                 f"Nomba: {naira}\nBybit funding: {usdt}\n"
                 f"Handled automatically today: ₦{today} of ₦{a.daily_limit}\n"
                 f"Naira owed on open BUY orders: ₦{self.db.naira_owed()}\n"
@@ -391,6 +411,63 @@ class Bot:
                 return "Usage: /relist [USDT_AMOUNT]  (leave blank to use Funding balance)"
         return self.ads.edit_sell_ad(self.usdt_balance, usdt_override=usdt_override, relist=True)
 
+    def proxy_status_text(self) -> str:
+        proxy_url, source = self.active_proxy()
+        src_note = f" (from {source})" if source != "none" else ""
+        return (
+            f"🌐 Bybit proxy: {mask_proxy(proxy_url)}{src_note}\n\n"
+            "Set a proxy (saved across restarts):\n"
+            "/proxy http://user:pass@host:port\n"
+            "/proxy socks5h://user:pass@host:port\n\n"
+            "Other commands:\n"
+            "/proxy test — check outbound IP\n"
+            "/proxy off — turn proxy off (direct)\n"
+            "/proxy reset — use BYBIT_PROXY from .env\n\n"
+            "Tip: whitelist the proxy IP in Bybit API Management."
+        )
+
+    def proxy_cmd(self, args: str = "") -> str:
+        raw = args.strip()
+        if not raw:
+            return self.proxy_status_text()
+        lower = raw.lower()
+        if lower == "test":
+            if self.bybit is None or not hasattr(self.bybit, "check_exit_ip"):
+                return "Bybit client is not ready yet."
+            try:
+                ip = self.bybit.check_exit_ip()
+            except (BybitError, requests.RequestException) as exc:
+                return f"❗ Proxy IP check failed: {exc}"
+            proxy_url, _ = self.active_proxy()
+            return (f"🌐 Outbound IP for Bybit: {ip}\n"
+                    f"Proxy: {mask_proxy(proxy_url)}\n"
+                    "Make sure this IP is whitelisted on your Bybit API key.")
+        if lower in ("off", "none", "disable"):
+            self._apply_proxy("")
+            self.db.set_flag("bybit:proxy", "")
+            self.db.log("proxy_updated", "Bybit proxy turned OFF from Telegram")
+            return "🌐 Bybit proxy turned OFF (connecting directly from VPS)."
+        if lower == "reset":
+            self.db.delete_flag("bybit:proxy")
+            env_proxy = self.s.bybit_proxy
+            try:
+                self._apply_proxy(env_proxy)
+            except ValueError as exc:
+                return f"❗ BYBIT_PROXY in .env is invalid: {exc}"
+            self.db.log("proxy_updated", f"Bybit proxy reset to .env: {mask_proxy(env_proxy)}")
+            return f"🌐 Bybit proxy reset to .env: {mask_proxy(env_proxy)}"
+        try:
+            url = validate_proxy_url(raw)
+        except ValueError as exc:
+            return f"❗ {exc}"
+        self._apply_proxy(url)
+        self.db.set_flag("bybit:proxy", url)
+        masked = mask_proxy(url)
+        self.db.log("proxy_updated", f"Bybit proxy set to {masked} from Telegram")
+        return (f"✅ Bybit proxy saved: {masked}\n"
+                "It applies immediately and survives restarts.\n"
+                "Send /proxy test to confirm the outbound IP, then whitelist that IP on your Bybit API key.")
+
     def dashboard_buttons(self) -> list[list[dict[str, str]]]:
         auto_label = "⏸ Autopilot: ON" if not self.autopilot.stopped else "▶️ Autopilot: STOPPED"
         kyc_label = "🛡 KYC: ON" if self.autopilot.kyc_enabled() else "⚠️ KYC: OFF"
@@ -425,6 +502,9 @@ class Bot:
                 {"text": "🔄 Refill Naira Now", "callback_data": "act:refill"},
                 {"text": "🚀 Relist Ad", "callback_data": "act:relist"},
             ])
+        rows.append([
+            {"text": "🌐 Proxy", "callback_data": "dash:proxy"},
+        ])
         return rows
 
     def dashboard(self, _args: str = "") -> tuple[str, list[list[dict[str, str]]]]:
@@ -506,6 +586,23 @@ class Bot:
             if message_id:
                 self.tg.edit_message(message_id, report, back_btn)
             return "Checked naira refill"
+        if data == "dash:proxy":
+            proxy_btns = [
+                [{"text": "🔎 Test Proxy IP", "callback_data": "act:proxytest"}],
+                [{"text": "⬅ Back to Dashboard", "callback_data": "dash:home"}],
+            ]
+            if message_id:
+                self.tg.edit_message(message_id, self.proxy_status_text(), proxy_btns)
+            return "Proxy settings"
+        if data == "act:proxytest":
+            report = self.proxy_cmd("test")
+            proxy_btns = [
+                [{"text": "🔎 Test Again", "callback_data": "act:proxytest"}],
+                [{"text": "⬅ Back to Dashboard", "callback_data": "dash:home"}],
+            ]
+            if message_id:
+                self.tg.edit_message(message_id, report, proxy_btns)
+            return "Tested proxy IP"
         return ""
 
     def run_forever(self) -> None:
@@ -529,11 +626,13 @@ class Bot:
             "/option4": self.toggle_option4,
             "/kyc": self.toggle_kyc,
             "/findbuys": self.find_buys_now,
+            "/proxy": self.proxy_cmd,
             "/help": lambda _args="": (
                 "/start, /menu: interactive dashboard with inline buttons\n"
                 "/status: balances, mode, advertiser level, toggles\n"
                 "/editad [USDT]: edit SELL ad price & USDT qty (keeps hidden if hidden)\n"
                 "/relist [USDT]: edit SELL ad price & USDT qty and bring it online\n"
+                "/proxy [URL|test|off|reset]: set, test, or clear the Bybit proxy\n"
                 "/stop, /go: halt or resume ALL automatic releases, payments and refills\n"
                 "/release ID: release a SELL order the bot held back\n"
                 "/pay ID: pay a BUY order the bot held back\n"

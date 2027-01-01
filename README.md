@@ -95,6 +95,7 @@ Only your own chat is answered.
 | `/kyc on\|off` | Toggle strict KYC name checking on payments and releases |
 | `/editad [USDT]` | Edit current SELL ad (online or hidden) with fixed price & USDT qty |
 | `/relist [USDT]` | Edit current SELL ad price & USDT qty and bring a hidden ad online |
+| `/proxy [URL\|test\|off\|reset]` | Set, test, turn off, or reset the Bybit proxy (passwords are masked) |
 | `/prices`, `/pause`, `/resume` | Ad pricing plan; stop or restart ad changes |
 
 ## Ad pricing and inventory

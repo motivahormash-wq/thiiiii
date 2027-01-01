@@ -485,3 +485,109 @@ def test_bybit_client_caches_online_ads_and_retries_rate_limit():
     assert sleeps == [2.0]
 
 
+def test_proxy_validation_masking_and_telegram_commands():
+    from p2pbot.bybit_client import mask_proxy, validate_proxy_url
+
+    assert validate_proxy_url("http://alice:secret@1.2.3.4:8080") == "http://alice:secret@1.2.3.4:8080"
+    assert validate_proxy_url("socks5h://1.2.3.4:1080") == "socks5h://1.2.3.4:1080"
+    with pytest.raises(ValueError):
+        validate_proxy_url("ftp://1.2.3.4:21")
+    with pytest.raises(ValueError):
+        validate_proxy_url("http://:8080")
+    with pytest.raises(ValueError):
+        validate_proxy_url("http://1.2.3.4:99999")
+
+    assert mask_proxy("") == "OFF (direct)"
+    assert mask_proxy("http://alice:secret@1.2.3.4:8080") == "http://***@1.2.3.4:8080"
+    assert "secret" not in mask_proxy("socks5h://alice:secret@1.2.3.4:1080")
+
+    class FakeResp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"ip": "102.88.1.2"}
+
+    class FakeSession:
+        def __init__(self):
+            self.proxies = {}
+            self.trust_env = True
+            self.headers = {}
+
+        def get(self, url, timeout=10):
+            return FakeResp()
+
+    class RecordingTelegram(FakeTelegram):
+        def __init__(self):
+            super().__init__()
+            self.edits = []
+
+        def send(self, text, buttons=None):
+            self.sent.append((text, buttons))
+
+        def edit_message(self, message_id, text, buttons=None):
+            self.edits.append((message_id, text, buttons))
+
+    db = Database(":memory:")
+    bybit = BybitP2PClient("k", "s", "https://x", session=FakeSession())
+    withdrawer = BybitP2PClient("k2", "s2", "https://x", session=FakeSession())
+    tg = RecordingTelegram()
+    bot = Bot(
+        settings(bybit_proxy="http://envuser:envpass@5.6.7.8:8080"),
+        bybit=bybit, nomba=FakeNomba(), db=db, telegram=tg, withdrawer=withdrawer,
+    )
+
+    # Initial proxy comes from .env and applies to both bybit and withdrawer.
+    assert bybit.proxy == "http://envuser:envpass@5.6.7.8:8080"
+    assert withdrawer.proxy == "http://envuser:envpass@5.6.7.8:8080"
+    assert bybit.http.trust_env is False
+    assert "envpass" not in bot.status_text()
+    assert "http://***@5.6.7.8:8080" in bot.status_text()
+
+    # Dashboard has Proxy button.
+    _, btns = bot.dashboard()
+    assert "dash:proxy" in [b["callback_data"] for row in btns for b in row]
+
+    # Invalid proxy is rejected cleanly.
+    assert "must start with" in bot.proxy_cmd("ftp://1.2.3.4:21")
+
+    # Setting proxy via Telegram saves it, masks password, and updates both clients.
+    reply = bot.proxy_cmd("socks5h://tguser:tgpass@9.9.9.9:1080")
+    assert "socks5h://***@9.9.9.9:1080" in reply
+    assert "tgpass" not in reply
+    assert bybit.http.proxies == {
+        "http": "socks5h://tguser:tgpass@9.9.9.9:1080",
+        "https": "socks5h://tguser:tgpass@9.9.9.9:1080",
+    }
+    assert withdrawer.proxy == "socks5h://tguser:tgpass@9.9.9.9:1080"
+    assert db.get_flag("bybit:proxy") == "socks5h://tguser:tgpass@9.9.9.9:1080"
+
+    # Test IP command returns outbound IP via the Bybit session.
+    assert "102.88.1.2" in bot.proxy_cmd("test")
+
+    # Turning proxy off overrides .env and clears proxies.
+    assert "OFF" in bot.proxy_cmd("off")
+    assert bybit.http.proxies == {}
+    assert bybit.http.trust_env is True
+    assert bot.active_proxy() == ("", "Telegram")
+
+    # Restarting Bot with same DB keeps Telegram OFF override.
+    restarted = Bot(
+        settings(bybit_proxy="http://envuser:envpass@5.6.7.8:8080"),
+        bybit=BybitP2PClient("k", "s", "https://x", session=FakeSession()),
+        nomba=FakeNomba(), db=db, telegram=tg,
+    )
+    assert restarted.active_proxy() == ("", "Telegram")
+    assert restarted.bybit.proxy == ""
+
+    # Reset clears Telegram override and restores .env proxy.
+    assert "http://***@5.6.7.8:8080" in bot.proxy_cmd("reset")
+    assert bybit.proxy == "http://envuser:envpass@5.6.7.8:8080"
+
+    # Callback buttons open Proxy panel and run IP test.
+    assert "Proxy settings" in bot.handle_callback("dash:proxy", 7)
+    assert "Tested proxy IP" in bot.handle_callback("act:proxytest", 7)
+    assert len(tg.edits) == 2
+
+
+

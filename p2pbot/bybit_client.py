@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 
@@ -33,6 +34,44 @@ SIDE_SELL = 1
 
 class BybitError(RuntimeError):
     pass
+
+
+ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
+
+
+def validate_proxy_url(raw: str) -> str:
+    """Validate and normalize a proxy URL. Raises ValueError if invalid."""
+    url = raw.strip()
+    if not url:
+        return ""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ALLOWED_PROXY_SCHEMES:
+        raise ValueError("Proxy must start with http://, https://, socks5://, or socks5h://")
+    if not parsed.hostname:
+        raise ValueError("Proxy URL is missing a host (example: http://user:pass@host:port)")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Proxy port must be a number between 1 and 65535") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Proxy port must be a number between 1 and 65535")
+    return url
+
+
+def mask_proxy(raw: str) -> str:
+    """Return a display-safe proxy string with any username/password hidden."""
+    if not raw:
+        return "OFF (direct)"
+    try:
+        parsed = urlparse(raw)
+        if not parsed.hostname:
+            return "(configured)"
+        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        port = f":{parsed.port}" if parsed.port else ""
+        auth = "***@" if parsed.username or parsed.password else ""
+        return f"{parsed.scheme}://{auth}{host}{port}"
+    except Exception:
+        return "(configured)"
 
 
 @dataclass
@@ -123,7 +162,8 @@ class BybitP2PClient:
 
     def __init__(self, api_key: str, api_secret: str, base_url: str, monitor_only: bool = True,
                  session: requests.Session | None = None,
-                 sleep_fn=time.sleep, clock_fn=time.monotonic):
+                 sleep_fn=time.sleep, clock_fn=time.monotonic,
+                 proxy: str = ""):
         self.api_key = api_key
         self.api_secret = api_secret
         self.base_url = base_url.rstrip("/")
@@ -133,6 +173,32 @@ class BybitP2PClient:
         self._clock = clock_fn
         self._last_call: dict[str, float] = {}
         self._online_cache: dict[tuple[str, str, int], tuple[float, list[dict[str, Any]]]] = {}
+        self.proxy = ""
+        if proxy:
+            self.set_proxy(proxy)
+
+    def set_proxy(self, raw: str) -> str:
+        """Apply or clear the proxy used for all Bybit HTTP requests."""
+        url = validate_proxy_url(raw)
+        self.proxy = url
+        self._online_cache.clear()
+        if url:
+            self.http.proxies = {"http": url, "https": url}
+            self.http.trust_env = False
+        else:
+            self.http.proxies = {}
+            self.http.trust_env = True
+        return url
+
+    def check_exit_ip(self) -> str:
+        """Return the outbound IP seen through the current Bybit session."""
+        resp = self.http.get("https://api.ipify.org?format=json", timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        ip = str(data.get("ip", "")).strip()
+        if not ip:
+            raise BybitError("IP check returned an empty response")
+        return ip
 
     def _throttle(self, path: str) -> None:
         min_gap = self._MIN_INTERVAL.get(path, 0.0)
