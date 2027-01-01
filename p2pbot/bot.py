@@ -442,11 +442,11 @@ class Bot:
             return (f"🌐 Outbound IP for Bybit: {ip}\n"
                     f"Proxy: {mask_proxy(proxy_url)}\n"
                     "Make sure this IP is whitelisted on your Bybit API key.")
-        if lower in ("off", "none", "disable"):
+        if lower in ("off", "none", "disable", "delete", "clear"):
             self._apply_proxy("")
             self.db.set_flag("bybit:proxy", "")
-            self.db.log("proxy_updated", "Bybit proxy turned OFF from Telegram")
-            return "🌐 Bybit proxy turned OFF (connecting directly from VPS)."
+            self.db.log("proxy_updated", "Bybit proxy deleted/turned OFF from Telegram")
+            return "🗑 Bybit proxy deleted and turned OFF (connecting directly from VPS)."
         if lower == "reset":
             self.db.delete_flag("bybit:proxy")
             env_proxy = self.s.bybit_proxy
@@ -505,6 +505,16 @@ class Bot:
         rows.append([
             {"text": "🌐 Proxy", "callback_data": "dash:proxy"},
         ])
+        return rows
+
+    def proxy_buttons(self, tested: bool = False) -> list[list[dict[str, str]]]:
+        proxy_url, source = self.active_proxy()
+        rows: list[list[dict[str, str]]] = [
+            [{"text": "🔎 Test Again" if tested else "🔎 Test Proxy IP", "callback_data": "act:proxytest"}],
+        ]
+        if proxy_url or source == "Telegram":
+            rows.append([{"text": "🗑 Delete Proxy", "callback_data": "act:proxydelete"}])
+        rows.append([{"text": "⬅ Back to Dashboard", "callback_data": "dash:home"}])
         return rows
 
     def dashboard(self, _args: str = "") -> tuple[str, list[list[dict[str, str]]]]:
@@ -587,22 +597,19 @@ class Bot:
                 self.tg.edit_message(message_id, report, back_btn)
             return "Checked naira refill"
         if data == "dash:proxy":
-            proxy_btns = [
-                [{"text": "🔎 Test Proxy IP", "callback_data": "act:proxytest"}],
-                [{"text": "⬅ Back to Dashboard", "callback_data": "dash:home"}],
-            ]
             if message_id:
-                self.tg.edit_message(message_id, self.proxy_status_text(), proxy_btns)
+                self.tg.edit_message(message_id, self.proxy_status_text(), self.proxy_buttons())
             return "Proxy settings"
         if data == "act:proxytest":
             report = self.proxy_cmd("test")
-            proxy_btns = [
-                [{"text": "🔎 Test Again", "callback_data": "act:proxytest"}],
-                [{"text": "⬅ Back to Dashboard", "callback_data": "dash:home"}],
-            ]
             if message_id:
-                self.tg.edit_message(message_id, report, proxy_btns)
+                self.tg.edit_message(message_id, report, self.proxy_buttons(tested=True))
             return "Tested proxy IP"
+        if data == "act:proxydelete":
+            report = self.proxy_cmd("delete")
+            if message_id:
+                self.tg.edit_message(message_id, f"{report}\n\n{self.proxy_status_text()}", self.proxy_buttons())
+            return "Proxy deleted"
         return ""
 
     def run_forever(self) -> None:
@@ -655,9 +662,15 @@ class Bot:
                     sell_hint = self.ads.last_plan.sell_price if self.ads.last_plan else None
                     self.new_restock.tick(self.naira_balance, self.usdt_balance,
                                           fallback_sell_price=sell_hint)
-                self.tg.handle_commands(commands, on_callback=self.handle_callback)
             except Exception as exc:  # keep running; tell the owner
                 log.exception("Loop error")
+                self.db.log("error", repr(exc))
+                self._report_error(exc)
+            # Always poll Telegram so /proxy off (and Delete Proxy) still works if Bybit is unreachable.
+            try:
+                self.tg.handle_commands(commands, on_callback=self.handle_callback)
+            except Exception as exc:
+                log.exception("Telegram command loop error")
                 self.db.log("error", repr(exc))
                 self._report_error(exc)
             time.sleep(self.s.poll_seconds)

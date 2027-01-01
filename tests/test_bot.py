@@ -584,10 +584,14 @@ def test_proxy_validation_masking_and_telegram_commands():
     assert "http://***@5.6.7.8:8080" in bot.proxy_cmd("reset")
     assert bybit.proxy == "http://envuser:envpass@5.6.7.8:8080"
 
-    # Callback buttons open Proxy panel and run IP test.
+    # Callback buttons open Proxy panel, run IP test, and delete proxy.
     assert "Proxy settings" in bot.handle_callback("dash:proxy", 7)
+    assert "act:proxydelete" in [b["callback_data"] for row in tg.edits[-1][2] for b in row]
     assert "Tested proxy IP" in bot.handle_callback("act:proxytest", 7)
-    assert len(tg.edits) == 2
+    assert "Proxy deleted" in bot.handle_callback("act:proxydelete", 7)
+    assert bybit.proxy == ""
+    assert db.get_flag("bybit:proxy") == ""
+    assert len(tg.edits) == 3
 
 
 
